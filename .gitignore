@@ -1,0 +1,19 @@
+# Build output. Rebuilt from source; never committed.
+/target/
+/target-test/
+
+# Credentials. The update feed is read with a token, and the token must not be
+# in the tree - it is supplied at build time as PS3AIO_UPDATE_TOKEN, or dropped
+# beside the exe as update_token.txt for a build made without the variable.
+update_token.txt
+
+# Editor and OS noise.
+*.swp
+*~
+Thumbs.db
+desktop.ini
+
+# Release binaries. Committed only when the deploy-key transport is used and a
+# GitHub Release cannot be created - the tag is the durable copy either way.
+# Left tracked on purpose when present.
+build_src.tar

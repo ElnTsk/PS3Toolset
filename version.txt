@@ -1,0 +1,25 @@
+# Update feed for the PS3 AIO Toolset.
+#
+# The shipped exe fetches this file at launch. If `version` names a build newer
+# than the one compiled into the exe, the toolset refuses to run and installs the
+# new one itself. Nothing else in this file can lock anyone out - a missing,
+# malformed or unreachable feed leaves the tools working.
+#
+# Editing a release means changing `version` here and nowhere else. The value is
+# the `version` field from Cargo.toml, three components, no leading v.
+# A staged build keeps its suffix here too (`1.0.0-beta`), so the feed and
+# the manifest name the same build.
+#
+# url    - the exe to download. Must be an http(s) URL ending in .exe, or it is
+#          ignored as a download target and the asset name is derived from the
+#          feed own location instead. Left out on purpose: the same text is
+#          served from two hosts, and a fixed url would pin it to one of them.
+# notes  - one line shown under the notice. Optional, keep it under ~70 chars.
+#
+# This file is published to two places from one string: the public feed
+# repository the shipped exe reads, and the Pi mirror on the LAN. They must
+# name the same version, and `publish.ps1` writes both from here for exactly
+# that reason.
+
+version=1.0.0-beta
+notes=PS3 All-in-One Toolset v1.0.0 Beta - 93 tools in one window, and it updates itself.

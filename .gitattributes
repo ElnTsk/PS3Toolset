@@ -1,0 +1,10 @@
+# Normalise line endings on the way in. Windows checkouts still get CRLF
+# because core.autocrlf is on; the repository stores LF so the tree diffs
+# cleanly against anything that reads it on another platform.
+* text=auto
+
+# Fixtures and key material. These are read byte-for-byte at runtime and a
+# line-ending conversion would corrupt them.
+*.bin  -text
+*.txt  text
+Cargo.lock text

@@ -1,0 +1,103 @@
+//! Puts the application icon into the Windows executable.
+//!
+//! Cargo has no notion of a Windows resource file, so `assets/app.ico` is
+//! compiled by the target toolchain's `windres` and the resulting COFF object is
+//! handed to the linker with `cargo:rustc-link-arg`. That resource is what
+//! Explorer, the taskbar and Alt-Tab read.
+//!
+//! The egui window icon is a separate thing and is *not* built here: it is baked
+//! as raw RGBA in `assets/icon-256.rgba` and `include_bytes!`d, so setting it
+//! costs no image decoder and no runtime file. See `window_icon()` in main.rs.
+//!
+//! A missing `windres` is a warning rather than a build failure. The icon is
+//! cosmetic, and refusing to compile on a host without binutils would be a worse
+//! trade than an exe with the default blank icon - which is visible at a glance
+//! and caught by the release check in `_tools/publish.ps1`.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/app.ico");
+    println!("cargo:rerun-if-changed=assets/icon-256.rgba");
+
+    // Nothing to embed off Windows, and windres does not exist there anyway.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let ico = manifest.join("assets").join("app.ico");
+    if !ico.exists() {
+        println!("cargo:warning=assets/app.ico is missing - the exe will have no icon");
+        return;
+    }
+
+    let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+
+    // Absolute paths in the .rc. windres resolves a bare ICON filename against
+    // its own working directory, which happens to be the manifest dir today.
+    // Forward slashes because windres treats a lone backslash as an escape.
+    let ico_path = ico.display().to_string().replace('\\', "/");
+    let rc = out.join("app.rc");
+    if std::fs::write(&rc, format!("1 ICON \"{}\"\n", ico_path)).is_err() {
+        println!("cargo:warning=could not write app.rc - the exe will have no icon");
+        return;
+    }
+
+    // The compiler is looked for by trying candidates, not by building a name
+    // from the target triple: cargo's triple is `x86_64-pc-windows-gnu` but
+    // mingw's binaries are prefixed `x86_64-w64-mingw32-`, so the obvious
+    // concatenation is a name that does not exist. WINDRES wins over all of
+    // them, for a host with an unusual layout.
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(w) = std::env::var("WINDRES") {
+        candidates.push(w);
+    }
+    if target.starts_with("x86_64") {
+        candidates.push("x86_64-w64-mingw32-windres".to_string());
+    } else if target.starts_with("i686") || target.starts_with("i586") {
+        candidates.push("i686-w64-mingw32-windres".to_string());
+    }
+    candidates.push(format!("{}-windres", target));
+    candidates.push("windres".to_string());
+
+    let windres = candidates.into_iter().find(|w| {
+        Command::new(w)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    });
+    let Some(windres) = windres else {
+        println!("cargo:warning=no windres on PATH - the exe will have no icon");
+        return;
+    };
+
+    let obj = out.join("app_res.o");
+    let status = Command::new(&windres)
+        .arg("--input")
+        .arg(&rc)
+        .arg("--output")
+        .arg(&obj)
+        .arg("--output-format=coff")
+        .status();
+
+    match status {
+        Ok(s) if s.success() => {
+            println!("cargo:rustc-link-arg={}", obj.display());
+        }
+        Ok(s) => println!(
+            "cargo:warning={} exited {} - the exe will have no icon",
+            windres, s
+        ),
+        Err(e) => println!(
+            "cargo:warning=could not run {} ({}) - the exe will have no icon",
+            windres, e
+        ),
+    }
+}

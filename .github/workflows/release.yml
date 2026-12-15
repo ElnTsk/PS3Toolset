@@ -1,0 +1,156 @@
+# Publish a GitHub Release whenever a version tag is pushed.
+#
+# Why this exists: creating a Release needs Contents: Read and write, and the
+# only credential that ever lives in the built exe is Contents: Read-only - by
+# design, because that token ships inside the binary and anyone holding the
+# binary holds the token. That left Release creation needing a human with a
+# browser, which is exactly the kind of step that gets skipped.
+#
+# The runner does not need a PAT at all. Actions gets a scoped, short-lived
+# GITHUB_TOKEN for the duration of the job. It never touches a developer
+# machine, it never ends up in a binary, and it expires on its own.
+#
+# The exe is not built here. `_tools/release.ps1` builds and tests it locally,
+# commits it to dist/, then tags. This job's only responsibility is turning that
+# tag into a Release page with the binary attached, and refusing to do it if the
+# artifact does not match the hash that was committed beside it.
+
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the tagged tree
+        uses: actions/checkout@v4
+        with:
+          # The tag is what we are releasing; fetch it explicitly rather than
+          # relying on the default shallow clone landing on the right commit.
+          fetch-depth: 0
+
+      - name: Resolve the artifact for this tag
+        id: artifact
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          EXE="dist/PS3-AIO-Rust_${TAG}.exe"
+
+          if [ ! -f "$EXE" ]; then
+            echo "::error::No artifact at $EXE. The tag must be pushed after release.ps1 stages it."
+            echo "Files in dist/:"
+            ls -la dist/ || true
+            exit 1
+          fi
+
+          echo "tag=$TAG"   >> "$GITHUB_OUTPUT"
+          echo "ver=$VER"   >> "$GITHUB_OUTPUT"
+          echo "exe=$EXE"   >> "$GITHUB_OUTPUT"
+          echo "size=$(stat -c%s "$EXE")" >> "$GITHUB_OUTPUT"
+
+      - name: Verify the artifact against the committed hash
+        id: verify
+        run: |
+          set -euo pipefail
+          EXE="${{ steps.artifact.outputs.exe }}"
+          ACTUAL="$(sha256sum "$EXE" | cut -d' ' -f1)"
+
+          # dist/SHA256.txt is written by release.ps1 from the same build. If the
+          # two disagree, something rewrote one of them and the release stops
+          # here rather than publishing a binary nobody verified.
+          if [ -f dist/SHA256.txt ]; then
+            EXPECTED="$(grep -oE '[a-f0-9]{64}' dist/SHA256.txt | head -1)"
+            if [ "$EXPECTED" != "$ACTUAL" ]; then
+              echo "::error::Hash mismatch. committed=$EXPECTED actual=$ACTUAL"
+              exit 1
+            fi
+            echo "hash matches dist/SHA256.txt"
+          else
+            echo "::warning::dist/SHA256.txt is missing; publishing on the computed hash alone"
+          fi
+
+          echo "sha256=$ACTUAL" >> "$GITHUB_OUTPUT"
+          echo "hash=$ACTUAL"   >> "$GITHUB_OUTPUT"
+
+      - name: Build the release body
+        id: body
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.artifact.outputs.tag }}"
+          SHA="${{ steps.verify.outputs.sha256 }}"
+          SIZE="${{ steps.artifact.outputs.size }}"
+          EXE="${{ steps.artifact.outputs.exe }}"
+
+          # version.txt is the same feed the shipped exe reads, so the note on
+          # the release page and the note in the update notice cannot disagree.
+          NOTES="$(sed -n 's/^notes=//p' version.txt | head -1)"
+          [ -n "$NOTES" ] || NOTES="Release $TAG"
+
+          {
+            echo "Native Rust port of the PS3 AIO Toolset by **Aldostools (Aldo Vargas)**."
+            echo "84 tools, one exe, no install, no runtime, no console window."
+            echo ""
+            echo '```'
+            echo "$(basename "$EXE")    $SIZE bytes"
+            echo "SHA256  $SHA"
+            echo '```'
+            echo ""
+            echo "## What changed"
+            echo ""
+            echo "$NOTES"
+            echo ""
+            echo "## The update gate"
+            echo ""
+            echo "On launch the toolset reads \`version.txt\` from this repository. If that"
+            echo "file names a build newer than the one running, the toolset stops and"
+            echo "offers this download link. The check **fails open**: offline, behind a"
+            echo "broken proxy, or with an unreachable feed, every tool works normally."
+            echo "Only a positive \"there is a newer build\" answer can block anything."
+            echo ""
+            echo "## Credits"
+            echo ""
+            echo "The full list is in the toolset under **All credits...** - Aldostools for"
+            echo "the original bundle, and naehrwert, flatz, MAGiC333X, ps3dev-net,"
+            echo "szczuru, Pink1, arnold, zecoxao, tpu, doobz, gingerbread, CaptainCPS-X,"
+            echo "Dlazzirb, Graf, glevand, Brunestud, RipCord, DeLiGht, Hykem, eslab,"
+            echo "Skiller and SchillauI for the tools it stands on."
+          } > /tmp/body.md
+
+          echo "wrote $(wc -l < /tmp/body.md) lines"
+
+      - name: Create the release and attach the exe
+        env:
+          # Scoped, short-lived, and never leaves the runner.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.artifact.outputs.tag }}"
+          EXE="${{ steps.artifact.outputs.exe }}"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists - uploading the asset to it"
+            gh release upload "$TAG" "$EXE" --clobber
+          else
+            gh release create "$TAG" "$EXE" \
+              --title "$TAG" \
+              --notes-file /tmp/body.md \
+              --latest
+          fi
+
+      - name: Report
+        run: |
+          echo "### Released ${{ steps.artifact.outputs.tag }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| | |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| asset | \`${{ steps.artifact.outputs.exe }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| size | ${{ steps.artifact.outputs.size }} bytes |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| sha256 | \`${{ steps.verify.outputs.sha256 }}\` |" >> "$GITHUB_STEP_SUMMARY"
