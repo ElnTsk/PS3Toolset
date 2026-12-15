@@ -95,8 +95,8 @@ jobs:
           [ -n "$NOTES" ] || NOTES="Release $TAG"
 
           {
-            echo "Native Rust port of the PS3 AIO Toolset by **Aldostools (Aldo Vargas)**."
-            echo "84 tools, one exe, no install, no runtime, no console window."
+            echo "Native Rust port of the PS3 All-in-One Toolset by **Aldostools (Aldo Vargas)**."
+            echo "93 tools, one exe, no install, no runtime, no console window."
             echo ""
             echo '```'
             echo "$(basename "$EXE")    $SIZE bytes"
