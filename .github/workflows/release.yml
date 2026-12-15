@@ -10,7 +10,7 @@
 # GITHUB_TOKEN for the duration of the job. It never touches a developer
 # machine, it never ends up in a binary, and it expires on its own.
 #
-# The exe is not built here. `_tools/release.ps1` builds and tests it locally,
+# The exe is not built here. The release script builds and tests it locally,
 # commits it to dist/, then tags. This job's only responsibility is turning that
 # tag into a Release page with the binary attached, and refusing to do it if the
 # artifact does not match the hash that was committed beside it.
@@ -45,7 +45,7 @@ jobs:
           EXE="dist/PS3-AIO-Rust_${TAG}.exe"
 
           if [ ! -f "$EXE" ]; then
-            echo "::error::No artifact at $EXE. The tag must be pushed after release.ps1 stages it."
+            echo "::error::No artifact at $EXE. The tag must be pushed after the release script stages it."
             echo "Files in dist/:"
             ls -la dist/ || true
             exit 1
@@ -63,7 +63,7 @@ jobs:
           EXE="${{ steps.artifact.outputs.exe }}"
           ACTUAL="$(sha256sum "$EXE" | cut -d' ' -f1)"
 
-          # dist/SHA256.txt is written by release.ps1 from the same build. If the
+          # dist/SHA256.txt is written by the release script from the same build. If the
           # two disagree, something rewrote one of them and the release stops
           # here rather than publishing a binary nobody verified.
           if [ -f dist/SHA256.txt ]; then

@@ -3836,8 +3836,8 @@ enum PanelBind {
 
 /// Explicit panel-to-field wiring, for the tools whose original control is
 /// captioned closely enough to name one of the tool's inputs. The ids are the
-/// original form's control indices from the capture dumps in `_uimap/`; they
-/// only move if `gen_panels.py` is regenerated from a different capture run.
+/// original form's control indices from the original control capture; they
+/// only move if the generator is run against a different capture.
 ///
 /// Anything not named here is drawn as a normal field under the panel, so a
 /// tool is never left with an unreachable input. There is no positional

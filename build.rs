@@ -12,7 +12,7 @@
 //! A missing `windres` is a warning rather than a build failure. The icon is
 //! cosmetic, and refusing to compile on a host without binutils would be a worse
 //! trade than an exe with the default blank icon - which is visible at a glance
-//! and caught by the release check in `_tools/publish.ps1`.
+//! and caught by the release check.
 
 use std::path::PathBuf;
 use std::process::Command;

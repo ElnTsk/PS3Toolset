@@ -16,10 +16,9 @@
 #          served from two hosts, and a fixed url would pin it to one of them.
 # notes  - one line shown under the notice. Optional, keep it under ~70 chars.
 #
-# This file is published to two places from one string: the public feed
-# repository the shipped exe reads, and the Pi mirror on the LAN. They must
-# name the same version, and `publish.ps1` writes both from here for exactly
-# that reason.
+# This file is published to more than one host from one string. They must all
+# name the same version, and the release tooling writes them from here for
+# exactly that reason.
 
 version=1.0.0-beta
 notes=PS3 All-in-One Toolset v1.0.0 Beta - 93 tools in one window, and it updates itself.

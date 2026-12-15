@@ -1511,7 +1511,7 @@ mod tests {
     ///
     /// The tag and the asset carry the **major** only - `version=53.0.0` in the
     /// feed, `v53` tag, `PS3-AIO-Rust_v53.exe` asset - because that is what
-    /// `release.ps1` actually publishes. Deriving from the three-part version
+    /// the release script actually publishes. Deriving from the three-part version
     /// builds a URL that 404s on every real release.
     #[test]
     fn the_download_url_is_derived_for_any_future_version() {
