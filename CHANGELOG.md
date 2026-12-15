@@ -1,0 +1,50 @@
+# Changelog
+
+Versions follow `MAJOR.MINOR.PATCH`, with `-beta` on a build that has not been
+through a release cycle yet. `version.txt` is the shipped truth; the feed the
+toolset reads names the same string.
+
+## v1.0.0-beta
+
+First release of the native toolset.
+
+```
+PS3-AIO-Rust_v1.exe    6,743,040 bytes
+SHA256  82571CBF38308E6E7BDEAA7348E26220C6991DF2482B7BC737F3C49D9C4C00BE
+```
+
+**93 tools in one window.** Every tool that ran as a separate executable in the
+original bundle now runs in-process, in a single window, with no console and no
+redistributable runtime.
+
+- **Package** - PS3 Package GUI, PKG Viewer, PKG ContentID, PBP Packer and
+  Unpacker, EDAT inspector and decrypt, RAP/KLic, PSN Liberator.
+- **EBOOT** - Eboot Info, Eboot Resigner, Eboot String Patcher, Self Decrypt,
+  Make Fself, Compare ELF, SFO Editor, Symbol Reader.
+- **Disc** - ISO Builder, ISO Inspector, ISO Extract, PSISO Split/Join,
+  genPS3ISO, Disc SFB Editor, PSARC.
+- **Console** - FTP Client, NET Server, mmRAS Client and Server, Registry
+  Editor, Get Console ID, Game Updates, Cheat Editor.
+- **Media** - PS1 Mem Card Manager, PS2 Classics Crypt, BD Emulator, Cover
+  Uploader, LastGame Customizer.
+- **Hex** - built-in editor with typed find, live inspector, editable ASCII
+  column.
+
+**Self-updating.** The toolset reads `version.txt` on launch. If that file names
+a newer build it downloads it, checks the length, the `MZ` header, the PE
+subsystem and the size floor and ceiling, then swaps itself in through a
+detached helper and relaunches. The check fails open - offline, behind a broken
+proxy, or with an unreachable feed, every tool works normally.
+
+**Rename, never delete first.** The swap moves the running exe aside rather than
+deleting it, so a failed move rolls back. Delete-then-move has a window where
+the toolset does not exist on disk.
+
+**Window title** reads `PS3 All-in-One Toolset v1.0.0 Beta`. The version label
+keeps every numeric component, so a future `1.0.1` shows as `1.0.1` and not as
+`1.0`.
+
+Verified before the tag was cut: 255 tests passing, 93 tools registered, PE
+subsystem 2 (GUI - no console window), machine type `0x8664`. A string sweep of
+the release binary and of every published text file for local paths, LAN
+addresses, usernames and token shapes came back clean.

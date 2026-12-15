@@ -67,7 +67,10 @@ jobs:
           # two disagree, something rewrote one of them and the release stops
           # here rather than publishing a binary nobody verified.
           if [ -f dist/SHA256.txt ]; then
-            EXPECTED="$(grep -oE '[a-f0-9]{64}' dist/SHA256.txt | head -1)"
+            # sha256sum in dist/SHA256.txt is uppercase; sha256sum(1) here prints
+            # lowercase. Normalise both before comparing, or every release fails
+            # the gate on a case difference.
+            EXPECTED="$(grep -oiE '[a-f0-9]{64}' dist/SHA256.txt | head -1 | tr 'A-Z' 'a-z')"
             if [ "$EXPECTED" != "$ACTUAL" ]; then
               echo "::error::Hash mismatch. committed=$EXPECTED actual=$ACTUAL"
               exit 1

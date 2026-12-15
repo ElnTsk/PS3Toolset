@@ -16,6 +16,7 @@ PS3-AIO-Rust_v1.exe    6.4 MB    one file, no dependencies
 
 Grab the newest `.exe` from [`dist/`](dist/), or from the
 [Releases](../../releases) page. It runs as-is. `dist/SHA256.txt` holds the hash.
+Release notes are in [`CHANGELOG.md`](CHANGELOG.md).
 
 You do not have to come back here for updates. The toolset reads a version feed
 on launch, and if that feed names a newer build it installs it itself: download,
