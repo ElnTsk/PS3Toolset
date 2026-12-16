@@ -1017,10 +1017,16 @@ fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn F
             // No content id - nothing is being signed.
             let input = args.first().ok_or("Missing input EBOOT/SELF")?;
             let output = args.get(1).ok_or("Missing output ELF path")?;
+            // A decrypted SELF is an ELF whatever the box was left saying. A
+            // path ending .BIN produces a file that looks encrypted, and every
+            // later tool - resigners, patchers, the hex editor's own filters -
+            // treats it as one. The extension is fixed at the point of action
+            // as well as in the form, because a path can arrive from the CLI.
+            let out_path = decrypted_output_path(output);
             let keys = args.get(2).map(|s| s.as_str()).filter(|s| !s.is_empty())
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| get_tools_dir().join("scetool/data/keys"));
-            ps3lib::eboot_resign("d", Path::new(input), Path::new(output), "", &keys, Some(progress))
+            ps3lib::eboot_resign("d", Path::new(input), &out_path, "", &keys, Some(progress))
                 .map_err(err)
         }
         "eboot_info" => {
@@ -2466,15 +2472,51 @@ struct Release {
 /// a test enforces it, so the entry at the top is always the build you are
 /// running.
 ///
-/// One entry, because there has only been one public release. It describes the
-/// whole toolset rather than a list of changes: a reader arriving at v1.0 Beta
-/// has nothing to compare it against.
+/// The first entry describes the whole toolset rather than a list of changes: a
+/// reader arriving at v1.0 Beta has nothing to compare it against. Every entry
+/// after it is a short list of what changed.
 ///
 /// Written for someone who has just double-clicked the exe, not for whoever
 /// built it. That means no numbers off the workbench - no pixel widths, no type
 /// names, no file layout - and one heading per thing a person would actually
 /// open the app to do. The build-level detail lives in the work notes.
-const CHANGELOG: &[Release] = &[Release {
+const CHANGELOG: &[Release] = &[
+    Release {
+        version: "v1.0.1 Beta",
+        lede: "Drag files onto the window, and the Eboot Decrypter now writes an \
+               .ELF instead of handing back something called .BIN. Small release, \
+               two things fixed, both of them things you hit in the first minute.",
+        groups: &[
+            (
+                "Drag and drop",
+                &[
+                    "Drop a file anywhere on the window and it goes into the tool you have open - no browse dialog.",
+                    "Drop a folder onto a tool that wants a folder and it fills that field instead of a file field.",
+                    "Drop onto the Eboot Editor and the file opens straight up in the hex view, ready to edit.",
+                    "Drop onto the PARAM.SFO editor and it loads the settings file and fills the grid.",
+                    "Nothing open? A drop opens the Eboot Editor on that file, since it can show you anything.",
+                    "A folder holding a dozen RAPs or ELFs can be dropped in one go on the tools that take a folder.",
+                    "While you are holding a file over the window it tells you what letting go will do, so you are never guessing.",
+                ],
+            ),
+            (
+                "Eboot Decrypter",
+                &[
+                    "It writes an .ELF. It used to name the output EBOOT.BIN, which made a decrypted file look encrypted and confused every tool that came after it.",
+                    "The Output row shows the corrected name before you press Decrypt, not after.",
+                    "The file picker for the input now accepts EBOOT.BIN. It was filtering for .ELF only, so the one file the page exists to open was hidden.",
+                ],
+            ),
+            (
+                "File pickers",
+                &[
+                    "A field that names several file types - \"EBOOT / SELF / SPRX\" - now shows all of them in the dialog instead of just the first.",
+                    "A field named for an EBOOT defaults to .bin, which is what an encrypted EBOOT is.",
+                ],
+            ),
+        ],
+    },
+    Release {
     version: "v1.0.0 Beta",
     lede: "93 PS3 tools in one window. What used to be a folder of separate \
            programs, console windows and readme files is now one app you double-click. \
@@ -2535,7 +2577,8 @@ const CHANGELOG: &[Release] = &[Release {
             ],
         ),
     ],
-}];
+    },
+];
 
 
 struct App {
@@ -2855,6 +2898,110 @@ impl App {
                 });
             });
     }
+
+    /// Route files dropped on the window to wherever they belong.
+    ///
+    /// With a tool open, every dropped path goes through `drop_fill_runner` -
+    /// the first empty input gets the path, the hex editor loads it, the SFO
+    /// editor loads it. With nothing open, a drop opens the Eboot Editor on the
+    /// first file, which is the one surface in the app that can show any file
+    /// without knowing what it is.
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if dropped.is_empty() {
+            return;
+        }
+
+        if self.open_runner.is_none() {
+            let Some(tool) = self
+                .tools
+                .iter()
+                .find(|t| t.native_func == "hex_editor")
+                .cloned()
+            else {
+                return;
+            };
+            self.open_runner = Some(ToolRunner::new(&tool));
+            self.show_whats_new = false;
+            if let Some(first) = dropped.first() {
+                let _ = hex_load_file(first);
+            }
+            return;
+        }
+
+        let runner = self.open_runner.as_mut().unwrap();
+        for p in &dropped {
+            if let Some(note) = drop_fill_runner(runner, p) {
+                if let Ok(mut o) = runner.output.lock() {
+                    *o = note;
+                }
+            }
+        }
+    }
+
+    /// What the drop overlay says, which is also the contract for what a drop
+    /// will do. One function so the label and the handler cannot drift apart.
+    fn drop_hint(&self) -> (String, String) {
+        match self.open_runner.as_ref() {
+            Some(r) if r.native_func == "hex_editor" => (
+                "Drop to open in Eboot Editor".to_string(),
+                "Release to load the file".to_string(),
+            ),
+            Some(r) if r.native_func == "sfo_editor_panel" => (
+                "Drop a PARAM.SFO to load it".to_string(),
+                "Release to fill SFO file and load".to_string(),
+            ),
+            Some(r) => (
+                format!("Drop to fill {}", r.tool_name),
+                "Release to put the path in the first empty input".to_string(),
+            ),
+            None => (
+                "Drop a file to open it in Eboot Editor".to_string(),
+                "Or open a tool and drop onto its form".to_string(),
+            ),
+        }
+    }
+
+    fn show_drop_overlay(&self, ctx: &egui::Context) {
+        let holding = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if !holding {
+            return;
+        }
+        let (title, sub) = self.drop_hint();
+        let screen = ctx.screen_rect();
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("drop_overlay"),
+        ));
+        painter.rect_filled(screen, 0.0, egui::Color32::from_rgba_unmultiplied(2, 6, 15, 210));
+        painter.rect_stroke(
+            screen.shrink(8.0),
+            8.0,
+            egui::Stroke::new(2.0, egui::Color32::from_rgb(34, 211, 238)),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            screen.center() - egui::vec2(0.0, 14.0),
+            egui::Align2::CENTER_CENTER,
+            title,
+            egui::FontId::proportional(20.0),
+            egui::Color32::WHITE,
+        );
+        painter.text(
+            screen.center() + egui::vec2(0.0, 14.0),
+            egui::Align2::CENTER_CENTER,
+            sub,
+            egui::FontId::proportional(13.0),
+            egui::Color32::from_rgb(148, 163, 184),
+        );
+        ctx.request_repaint();
+    }
 }
 
 /// Write an egui frame grab as a 24-bit BMP (no image crate in the tree).
@@ -2903,6 +3050,10 @@ impl eframe::App for App {
                 return;
             }
         }
+
+        // Files dragged onto the window. Handled before the UI is built so the
+        // field the drop fills is the one painted this frame.
+        self.handle_dropped_files(ctx);
 
         // Background pinger: re-poll the feed every 10 minutes. When a check
         // comes back Outdated the gate above shows the update page on the next
@@ -3297,6 +3448,10 @@ impl eframe::App for App {
             }
         }
 
+        // Drop overlay, painted above everything else while a file is held over
+        // the window. Drawn after the credits window so it covers it too.
+        self.show_drop_overlay(ctx);
+
         // Screenshot harness: let the panel settle, ask egui for one frame,
         // write it out and leave.
         if let Some((_, out)) = self.shot.clone() {
@@ -3681,9 +3836,83 @@ fn auto_fill_eboot_output(fields: &mut [(FieldDef, FieldValue)], auto_out: &mut 
     *auto_out = String::new();
 }
 
+/// The path a decryption writes to: an ELF, whatever the box said. A decrypted
+/// file called EBOOT.BIN reads as still-encrypted to every later tool, so the
+/// extension is corrected at the point of action as well as in the form - a path
+/// can arrive from the CLI, where no form ran.
+fn decrypted_output_path(output: &str) -> std::path::PathBuf {
+    let p = std::path::Path::new(output);
+    let ext = p
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "" | "bin" | "self" | "sprx" | "pkg") {
+        p.with_extension("ELF")
+    } else {
+        p.to_path_buf()
+    }
+}
+
 #[cfg(test)]
 mod eboot_output_tests {
     use super::*;
+
+    #[test]
+    fn a_decryption_always_names_its_output_an_elf() {
+        assert_eq!(
+            decrypted_output_path(r"D:\modloader\New folder\EBOOT.BIN"),
+            std::path::PathBuf::from(r"D:\modloader\New folder\EBOOT.ELF")
+        );
+        assert_eq!(
+            decrypted_output_path(r"D:\x\EBOOT.bin"),
+            std::path::PathBuf::from(r"D:\x\EBOOT.ELF")
+        );
+        assert_eq!(
+            decrypted_output_path(r"D:\x\EBOOT.SELF"),
+            std::path::PathBuf::from(r"D:\x\EBOOT.ELF")
+        );
+        // A name with no extension is a name the tool would otherwise write
+        // verbatim, which is the same bug wearing a different hat.
+        assert_eq!(
+            decrypted_output_path(r"D:\x\EBOOT"),
+            std::path::PathBuf::from(r"D:\x\EBOOT.ELF")
+        );
+        // An ELF already named as one keeps its exact spelling.
+        assert_eq!(
+            decrypted_output_path(r"D:\x\EBOOT.ELF"),
+            std::path::PathBuf::from(r"D:\x\EBOOT.ELF")
+        );
+    }
+
+    /// The reported bug: the decrypter's output row showed - and wrote -
+    /// EBOOT.BIN. The derived name lived only in the runner field while the
+    /// panel repainted its own empty box, and the run read the panel value.
+    #[test]
+    fn the_derived_output_reaches_the_panel_box() {
+        let tool = all_tools()
+            .into_iter()
+            .find(|t| t.name == "Eboot Decrypter")
+            .expect("decrypter is in the catalogue");
+        let mut runner = ToolRunner::new(&tool);
+        if let FieldValue::Text(s) = &mut runner.fields[0].1 {
+            *s = r"D:\modloader\New folder\1HGCAT\USRDIR\EBOOT.BIN".to_string();
+        }
+        auto_fill_eboot_output(&mut runner.fields, &mut runner.auto_out, true);
+        sync_output_to_panel(&mut runner, "Output file");
+        let shown = runner
+            .panel
+            .as_ref()
+            .map(|st| st.text_of("e1").to_string())
+            .unwrap_or_default();
+        assert!(
+            shown.to_ascii_lowercase().ends_with(".elf"),
+            "panel shows {shown:?}"
+        );
+        assert!(
+            !shown.to_ascii_lowercase().ends_with(".bin"),
+            "panel still shows the encrypted name: {shown:?}"
+        );
+    }
 
     fn fields(input: &str, output: &str) -> Vec<(FieldDef, FieldValue)> {
         let def = |l: &'static str, k: FieldKind| FieldDef { label: l, kind: k };
@@ -4658,28 +4887,7 @@ fn hex_editor_ui(ui: &mut egui::Ui) {
                 .add_filter("All files", &["*"])
                 .pick_file()
             {
-                match std::fs::read(&p) {
-                    Ok(d) => {
-                        st.data = d;
-                        st.path = Some(p);
-                        st.dirty = false;
-                        st.cursor = 0;
-                        st.byte_in.clear();
-                        // Hits and a scroll target both belong to the old file.
-                        st.hits.clear();
-                        st.hit_len = 0;
-                        st.hits_for.clear();
-                        st.hit_i = 0;
-                        st.scroll_to_row = None;
-                        // Undo history belongs to the file that just closed.
-                        st.undo.clear();
-                        st.redo.clear();
-                        st.sel_anchor = None;
-                        st.nib_hi = true;
-                        st.status = "loaded".to_string();
-                    }
-                    Err(e) => st.status = format!("open failed: {}", e),
-                }
+                hex_load_into(&mut st, &p);
             }
         }
 
@@ -5478,11 +5686,11 @@ fn hex_editor_ui(ui: &mut egui::Ui) {
     ui.add_space(6.0);
 
     if st.data.is_empty() {
-        ui.label(
-            egui::RichText::new("Open an EBOOT.BIN, SELF or ELF to edit its bytes.")
-                .color(dim)
-                .size(12.0),
-        );
+        // Nothing loaded: the entire body of the page is empty. The drop target
+        // goes in the middle of that space rather than a line of grey text at
+        // the top, because the middle is where the eye lands and where the file
+        // is about to be let go of.
+        hex_drop_zone(ui, dim);
         return;
     }
 
@@ -6110,6 +6318,18 @@ fn show_runner(ui: &mut egui::Ui, runner: &mut ToolRunner, for_shot: bool) -> bo
     });
     ui.add_space(12.0);
 
+    // Every page that can take a dropped file says so, on the page. The drop
+    // handler works without this banner, but a feature nobody can see is a
+    // feature nobody uses - the fields look like they only take a typed path.
+    //
+    // The hex editor is the exception: its whole body is empty until a file is
+    // loaded, so it puts the same words in the middle of that empty space
+    // instead of a strip at the top. Two hints on one page would read like a
+    // form with a sticker on it.
+    if runner.native_func != "hex_editor" {
+        drop_hint_strip(ui, runner);
+    }
+
     // The hex editor owns its own surface: it is not a form, has no fields and
     // no Run button, so it short-circuits before any panel or field rendering.
     if runner.native_func == "hex_editor" {
@@ -6122,9 +6342,11 @@ fn show_runner(ui: &mut egui::Ui, runner: &mut ToolRunner, for_shot: bool) -> bo
     match runner.native_func.as_str() {
         "eboot_resign" | "eboot_fw_resign" => {
             auto_fill_eboot_output(&mut runner.fields, &mut runner.auto_out, false);
+            sync_output_to_panel(runner, "Output file");
         }
         "eboot_decrypt" => {
             auto_fill_eboot_output(&mut runner.fields, &mut runner.auto_out, true);
+            sync_output_to_panel(runner, "Output file");
         }
         _ => {}
     }
@@ -6275,6 +6497,312 @@ fn show_runner(ui: &mut egui::Ui, runner: &mut ToolRunner, for_shot: bool) -> bo
                 });
         });
     close
+}
+
+// ── Drag and drop ───────────────────────────────────────────────────
+//
+// Dropping a path on the window fills the tool's input instead of opening the
+// system picker. One rule for every tool: the path goes in the first empty
+// input that can take it, and if every input is full the first input is
+// overwritten, so dropping again replaces rather than stacks. A folder goes to
+// a Dir field, or to a File field whose caption says it takes a folder; a file
+// never goes to a Dir field.
+
+/// A page can take a drop when it has a field that holds a path. The hex editor
+/// and the SFO editor keep their path in their own state rather than in a
+/// `FieldDef`, so they are named here.
+fn takes_drop(runner: &ToolRunner) -> bool {
+    matches!(runner.native_func.as_str(), "hex_editor" | "sfo_editor_panel")
+        || runner.fields.iter().any(|(d, _)| {
+            matches!(d.kind, FieldKind::File(_) | FieldKind::Dir | FieldKind::Save(_))
+        })
+}
+
+/// What the banner on the page says, from the shape of the page rather than
+/// from a `ToolRunner`, so the hex editor's empty state can use the same words
+/// without building one.
+///
+/// Kept beside the handler's own rule so the sentence and the behaviour cannot
+/// drift apart: this names the thing, `drop_target_field` is what actually
+/// happens when it is released.
+fn drop_text_for(
+    func: &str,
+    has_file: bool,
+    has_dir: bool,
+) -> Option<(&'static str, &'static str)> {
+    match func {
+        "hex_editor" => Some((
+            "Drag and drop a file here",
+            "EBOOT.BIN, SELF, ELF or SPRX - it opens here, ready to look at or patch",
+        )),
+        "sfo_editor_panel" => Some((
+            "Drag and drop a PARAM.SFO here",
+            "It loads the file and fills the fields below",
+        )),
+        _ => match (has_file, has_dir) {
+            (false, false) => None,
+            (true, true) => Some((
+                "Drag and drop a file or folder here",
+                "It goes into whichever input is still empty",
+            )),
+            (false, true) => Some((
+                "Drag and drop a folder here",
+                "It goes into the first empty folder input",
+            )),
+            (true, false) => Some((
+                "Drag and drop a file here",
+                "It goes into the first empty input on this page",
+            )),
+        },
+    }
+}
+
+fn drop_banner_text(runner: &ToolRunner) -> Option<(&'static str, &'static str)> {
+    if !takes_drop(runner) {
+        return None;
+    }
+    let has_file = runner
+        .fields
+        .iter()
+        .any(|(d, _)| matches!(d.kind, FieldKind::File(_) | FieldKind::Save(_)));
+    let has_dir = runner
+        .fields
+        .iter()
+        .any(|(d, _)| matches!(d.kind, FieldKind::Dir));
+    drop_text_for(&runner.native_func, has_file, has_dir)
+}
+
+/// The banner itself. Drawn above the form on every page that takes a drop, so
+/// the affordance is visible instead of implied by a text box that looks typed.
+fn drop_hint_strip(ui: &mut egui::Ui, runner: &ToolRunner) {
+    let Some((line, sub)) = drop_banner_text(runner) else {
+        return;
+    };
+    egui::Frame::NONE
+        .fill(egui::Color32::from_rgb(12, 24, 34))
+        .stroke(egui::Stroke::new(
+            1.0,
+            egui::Color32::from_rgba_unmultiplied(34, 211, 238, 140),
+        ))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    egui::RichText::new(line)
+                        .color(egui::Color32::from_rgb(226, 232, 240))
+                        .size(13.0)
+                        .strong(),
+                );
+                ui.label(
+                    egui::RichText::new(sub)
+                        .color(egui::Color32::from_rgb(100, 116, 139))
+                        .size(11.0),
+                );
+            });
+        });
+    ui.add_space(8.0);
+}
+
+/// The hex editor's empty body, as a drop target.
+///
+/// A dashed-looking framed panel in the middle of the dead space, with the same
+/// words the strip uses. Drawn rather than laid out as widgets: it is one
+/// surface, and a grid of labels inside a scrolling area would have to be
+/// measured to stay centred.
+fn hex_drop_zone(ui: &mut egui::Ui, dim: egui::Color32) {
+    let (line, sub) = drop_text_for("hex_editor", false, false)
+        .unwrap_or(("Drag and drop a file here", ""));
+
+    let avail = ui.available_rect_before_wrap();
+    let width = (avail.width() - 24.0).clamp(240.0, 720.0);
+    let height = (avail.height() - 16.0).clamp(140.0, 320.0);
+    let size = egui::vec2(width, height);
+    // Centred in the space that is left, not centred in the window: the
+    // toolbar above owns the top of the page.
+    let rect = egui::Rect::from_center_size(avail.center(), size);
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, 10.0, egui::Color32::from_rgb(9, 18, 28));
+    painter.rect_stroke(
+        rect,
+        10.0,
+        egui::Stroke::new(1.5, egui::Color32::from_rgba_unmultiplied(34, 211, 238, 190)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center() - egui::vec2(0.0, 14.0),
+        egui::Align2::CENTER_CENTER,
+        line,
+        egui::FontId::proportional(20.0),
+        egui::Color32::from_rgb(226, 232, 240),
+    );
+    if !sub.is_empty() {
+        painter.text(
+            rect.center() + egui::vec2(0.0, 14.0),
+            egui::Align2::CENTER_CENTER,
+            sub,
+            egui::FontId::proportional(12.5),
+            dim,
+        );
+    }
+
+    // Consume the space the panel occupies so nothing below is laid out over it.
+    ui.allocate_space(egui::vec2(avail.width(), height + 16.0));
+}
+
+fn drop_kind_rank(kind: &FieldKind, label: &str, is_dir: bool) -> Option<u8> {
+    match kind {
+        FieldKind::File(_) => {
+            if !is_dir || label.to_ascii_lowercase().contains("folder") {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        FieldKind::Dir => {
+            if is_dir {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        FieldKind::Save(_) => {
+            if is_dir {
+                None
+            } else {
+                Some(1)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn drop_field_is_empty(fv: &FieldValue) -> bool {
+    match fv {
+        FieldValue::Text(s) => s.trim().is_empty(),
+        FieldValue::Bool(_) => true,
+    }
+}
+
+fn drop_target_field(fields: &[(FieldDef, FieldValue)], is_dir: bool) -> Option<usize> {
+    let mut best: Option<(u8, u8, usize)> = None;
+    for (ix, (fdef, fval)) in fields.iter().enumerate() {
+        let Some(rank) = drop_kind_rank(&fdef.kind, fdef.label, is_dir) else {
+            continue;
+        };
+        let key = (rank, if drop_field_is_empty(fval) { 0u8 } else { 1u8 }, ix);
+        if best.map_or(true, |b| key < b) {
+            best = Some(key);
+        }
+    }
+    best.map(|(_, _, ix)| ix)
+}
+
+fn panel_text_id_for(tool: &str, label: &str) -> Option<&'static str> {
+    panel_bindings(tool).iter().find_map(|b| match b {
+        PanelBind::Text { field, id } if *field == label => Some(*id),
+        _ => None,
+    })
+}
+
+/// Put a derived output path back into the panel box that owns it.
+///
+/// The panel paints from its own text, and the binding copies panel -> field
+/// after the frame is drawn. A path derived only in the field is therefore
+/// erased by an empty panel box, or by whatever a picker left in it - which is
+/// how a decrypter ended up writing EBOOT.BIN. This keeps the two saying the
+/// same thing before anything is drawn or run.
+fn sync_output_to_panel(runner: &mut ToolRunner, label: &str) {
+    let Some(id) = panel_text_id_for(&runner.tool_name, label) else {
+        return;
+    };
+    let value = runner.fields.iter().find_map(|(d, v)| {
+        if d.label != label {
+            return None;
+        }
+        match v {
+            FieldValue::Text(s) => Some(s.clone()),
+            _ => None,
+        }
+    });
+    let Some(value) = value else { return; };
+    if let Some(st) = runner.panel.as_mut() {
+        st.set_text(id, &value);
+    }
+}
+
+/// Put one dropped path into a runner. Returns a note for the output console
+/// when the tool did its own work with the path (the SFO editor loads on drop).
+fn drop_fill_runner(runner: &mut ToolRunner, path: &std::path::Path) -> Option<String> {
+    if runner.native_func == "hex_editor" {
+        let _ = hex_load_file(path);
+        return None;
+    }
+
+    let text = path.to_string_lossy().to_string();
+    let is_dir = path.is_dir();
+
+    if runner.native_func == "sfo_editor_panel" {
+        if let Some(st) = runner.panel.as_mut() {
+            st.set_text("sfo_path", &text);
+            let res = panels::sfo_load(st);
+            return Some(match res {
+                Ok(m) => m,
+                Err(e) => format!("ERROR: {}", e),
+            });
+        }
+    }
+
+    let Some(ix) = drop_target_field(&runner.fields, is_dir) else {
+        return None;
+    };
+    let label = runner.fields[ix].0.label;
+    if let FieldValue::Text(s) = &mut runner.fields[ix].1 {
+        *s = text.clone();
+    }
+    // A panel-bound field is repainted from the panel's own text every frame,
+    // so the drop has to land in the panel state as well or the next frame
+    // wipes it.
+    if let Some(id) = panel_text_id_for(&runner.tool_name, label) {
+        if let Some(st) = runner.panel.as_mut() {
+            st.set_text(id, &text);
+        }
+    }
+    None
+}
+
+/// Load a file into the hex editor state. Shared by the Open button and a
+/// dropped file so both reset the same per-file state - hits, undo history and
+/// scroll target all belong to the file that just closed.
+fn hex_load_into(st: &mut HexState, p: &std::path::Path) -> String {
+    match std::fs::read(p) {
+        Ok(d) => {
+            st.data = d;
+            st.path = Some(p.to_path_buf());
+            st.dirty = false;
+            st.cursor = 0;
+            st.byte_in.clear();
+            st.hits.clear();
+            st.hit_len = 0;
+            st.hits_for.clear();
+            st.hit_i = 0;
+            st.scroll_to_row = None;
+            st.undo.clear();
+            st.redo.clear();
+            st.sel_anchor = None;
+            st.nib_hi = true;
+            st.status = "loaded".to_string();
+        }
+        Err(e) => st.status = format!("open failed: {}", e),
+    }
+    st.status.clone()
+}
+
+fn hex_load_file(p: &std::path::Path) -> String {
+    let mut st = HEX_STATE.lock().unwrap();
+    hex_load_into(&mut st, p)
 }
 
 #[cfg(test)]
@@ -6965,6 +7493,203 @@ mod bsd_panel_tests {
                 assert!(
                     labels.iter().any(|l| *l == f),
                     "{name}: binding points at {f:?}, which is not one of {labels:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+
+    const F: &[(&str, &str)] = &[("All", "*.*")];
+
+    fn field(label: &'static str, kind: FieldKind) -> (FieldDef, FieldValue) {
+        (FieldDef { label, kind }, FieldValue::Text(String::new()))
+    }
+
+    #[test]
+    fn a_dropped_file_fills_the_first_empty_input_not_the_output() {
+        let fields = vec![
+            field("Output file", FieldKind::Save(F)),
+            field("Input file", FieldKind::File(F)),
+        ];
+        assert_eq!(drop_target_field(&fields, false), Some(1));
+    }
+
+    #[test]
+    fn a_second_drop_fills_the_next_empty_input() {
+        let mut fields = vec![
+            field("ELF file 1", FieldKind::File(F)),
+            field("ELF file 2", FieldKind::File(F)),
+        ];
+        fields[0].1 = FieldValue::Text("a.elf".into());
+        assert_eq!(drop_target_field(&fields, false), Some(1));
+    }
+
+    #[test]
+    fn a_full_form_overwrites_its_first_input() {
+        let mut fields = vec![
+            field("Input file", FieldKind::File(F)),
+            field("Output file", FieldKind::Save(F)),
+        ];
+        fields[0].1 = FieldValue::Text("a.bin".into());
+        fields[1].1 = FieldValue::Text("b.bin".into());
+        assert_eq!(drop_target_field(&fields, false), Some(0));
+    }
+
+    #[test]
+    fn a_folder_goes_to_a_dir_field_and_never_to_a_file_field() {
+        let fields = vec![
+            field("Input file", FieldKind::File(F)),
+            field("Output dir", FieldKind::Dir),
+        ];
+        assert_eq!(drop_target_field(&fields, true), Some(1));
+        assert_eq!(drop_target_field(&fields, false), Some(0));
+    }
+
+    #[test]
+    fn a_folder_lands_in_a_file_field_whose_caption_says_folder() {
+        let fields = vec![
+            field("Input file", FieldKind::File(F)),
+            field("RAP file (or a folder of them)", FieldKind::File(F)),
+        ];
+        assert_eq!(drop_target_field(&fields, true), Some(1));
+    }
+
+    #[test]
+    fn entry_and_check_and_combo_fields_are_never_drop_targets() {
+        let fields = vec![
+            field("Content ID", FieldKind::Entry),
+            (
+                FieldDef { label: "Verbose", kind: FieldKind::Check },
+                FieldValue::Bool(false),
+            ),
+            field("Mode", FieldKind::Combo(&["a", "b"])),
+        ];
+        assert_eq!(drop_target_field(&fields, false), None);
+    }
+
+    #[test]
+    fn panel_text_binding_resolves_the_id_for_the_input() {
+        assert_eq!(panel_text_id_for("Eboot Decrypter", "Input file"), Some("e0"));
+        assert_eq!(panel_text_id_for("Eboot Decrypter", "Output file"), Some("e1"));
+        assert_eq!(panel_text_id_for("Eboot Decrypter", "No such field"), None);
+    }
+
+    fn tool(name: &'static str, func: &'static str, fields: Vec<FieldDef>) -> ToolDef {
+        ToolDef {
+            name,
+            desc: "",
+            category: "Test",
+            color: egui::Color32::WHITE,
+            fields,
+            native_func: func,
+        }
+    }
+
+    #[test]
+    fn a_page_with_no_path_field_shows_no_banner() {
+        // Promising a drop on a page that cannot take one is worse than silence:
+        // the reader drops a file and nothing happens.
+        let t = tool(
+            "Fake",
+            "fake",
+            vec![
+                FieldDef { label: "Content ID", kind: FieldKind::Entry },
+                FieldDef { label: "Mode", kind: FieldKind::Combo(&["a", "b"]) },
+                FieldDef { label: "Verbose", kind: FieldKind::Check },
+            ],
+        );
+        let r = ToolRunner::new(&t);
+        assert!(!takes_drop(&r));
+        assert_eq!(drop_banner_text(&r), None);
+    }
+
+    #[test]
+    fn a_file_page_says_drag_a_file_here() {
+        let t = tool(
+            "Fake",
+            "fake",
+            vec![FieldDef { label: "Input file", kind: FieldKind::File(F) }],
+        );
+        let r = ToolRunner::new(&t);
+        let (line, _) = drop_banner_text(&r).expect("banner");
+        assert!(line.contains("Drag and drop"), "{line}");
+        assert!(line.contains("file"), "{line}");
+    }
+
+    #[test]
+    fn a_folder_only_page_asks_for_a_folder() {
+        let t = tool(
+            "Fake",
+            "fake",
+            vec![FieldDef { label: "Output folder", kind: FieldKind::Dir }],
+        );
+        let r = ToolRunner::new(&t);
+        let (line, _) = drop_banner_text(&r).expect("banner");
+        assert!(line.contains("folder"), "{line}");
+    }
+
+    #[test]
+    fn a_page_taking_both_names_both() {
+        let t = tool(
+            "Fake",
+            "fake",
+            vec![
+                FieldDef { label: "Package", kind: FieldKind::File(F) },
+                FieldDef { label: "Output folder", kind: FieldKind::Dir },
+            ],
+        );
+        let r = ToolRunner::new(&t);
+        let (line, _) = drop_banner_text(&r).expect("banner");
+        assert!(line.contains("file or folder"), "{line}");
+    }
+
+    #[test]
+    fn the_two_own_surface_tools_always_banner() {
+        for func in ["hex_editor", "sfo_editor_panel"] {
+            let t = tool("Fake", func, Vec::new());
+            let r = ToolRunner::new(&t);
+            assert!(takes_drop(&r), "{func} takes a drop");
+            assert!(drop_banner_text(&r).is_some(), "{func} banners");
+        }
+    }
+
+    #[test]
+    fn the_hex_editors_empty_body_names_the_files_it_takes() {
+        // The hex editor has no fields, so its hint comes from the function
+        // name. It is the one page whose hint is drawn in the middle of the
+        // empty space rather than as a strip, and both read from this text.
+        let (line, sub) = drop_text_for("hex_editor", false, false).expect("hex hint");
+        assert_eq!(line, "Drag and drop a file here");
+        assert!(sub.contains("EBOOT.BIN"), "{sub}");
+        // "below" would be wrong here: the hint sits in the space the file
+        // lands in, not above it.
+        assert!(!sub.contains("below"), "{sub}");
+    }
+
+    #[test]
+    fn a_page_with_nothing_to_drop_onto_says_nothing() {
+        assert_eq!(drop_text_for("eboot_info", false, false), None);
+    }
+
+    #[test]
+    fn the_decrypter_page_banners_and_every_path_tool_does_too() {
+        // Caught at the door: a new tool added without a path field would ship
+        // with no way in for a dropped file, and this is the cheapest place to
+        // notice.
+        for t in all_tools() {
+            let r = ToolRunner::new(&t);
+            let has_path = t.fields.iter().any(|d| {
+                matches!(d.kind, FieldKind::File(_) | FieldKind::Dir | FieldKind::Save(_))
+            });
+            if has_path {
+                assert!(
+                    drop_banner_text(&r).is_some(),
+                    "{} has a path field but no drop banner",
+                    t.name
                 );
             }
         }

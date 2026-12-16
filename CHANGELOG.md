@@ -4,6 +4,22 @@ Versions follow `MAJOR.MINOR.PATCH`, with `-beta` on a build that has not been
 through a release cycle yet. `version.txt` is the shipped truth; the feed the
 toolset reads names the same string.
 
+## v1.0.1-beta
+
+Drag and drop, and the Eboot Decrypter writes an ELF.
+
+- Drop a file anywhere on the window and it fills the open tool's input - no
+  browse dialog. A folder goes to a folder field. Drop on the Eboot Editor and
+  the file opens in the hex view; drop on the PARAM.SFO editor and it loads.
+  With nothing open, a drop opens the Eboot Editor on that file.
+- Holding a file over the window shows what releasing it will do.
+- Eboot Decrypter: the output is named `.ELF` instead of `EBOOT.BIN`, and the
+  Output row shows that name before you press Decrypt.
+- Eboot Decrypter: the input picker accepts `EBOOT.BIN`. It was filtering for
+  `.ELF` only, so the file the page exists to open was hidden.
+- File pickers whose caption names several types now offer all of them, and an
+  `EBOOT` field defaults to `.bin`.
+
 ## v1.0.0-beta
 
 First release of the native toolset.

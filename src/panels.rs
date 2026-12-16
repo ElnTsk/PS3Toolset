@@ -263,17 +263,24 @@ fn draw_item(ui: &mut egui::Ui, item: &Item, st: &mut PanelState) {
     draw_item_w(ui, item, st, None);
 }
 
-/// The extension a path caption is asking for.
+/// The extensions a path caption is asking for.
 ///
 /// The original panels name their file types in the caption - `(*.pkg)`,
 /// `(*.xml)` - and the rest name the thing in words, so both are read here. A
-/// caption that names nothing stays `None` rather than guessing, because a wrong
+/// caption that names nothing stays empty rather than guessing, because a wrong
 /// default extension is worse than none: it makes the dialog write
 /// `save.iso` when the tool wanted `save.pkg`.
-fn path_ext(label: &str) -> Option<&'static str> {
+///
+/// More than one extension is normal: "Input EBOOT / SELF / SPRX:" names three
+/// kinds of file and the reader may hold any of them. Returning only the first
+/// match used to filter that picker to `*.self`, which hid the EBOOT.BIN the
+/// page exists to open; the first entry is still the dialog's default
+/// extension for a Save.
+fn path_exts(label: &str) -> Vec<&'static str> {
     const KNOWN: [&str; 12] = ["pkg", "iso", "pbp", "xml", "elf", "sfo", "self",
                                "sprx", "rif", "rap", "edat", "p3t"];
     let low = label.to_ascii_lowercase();
+    let mut out: Vec<&'static str> = Vec::new();
     // A `*.ext` in the caption wins - it is the original's own answer.
     if let Some(at) = low.find("*.") {
         let rest = &low[at + 2..];
@@ -282,15 +289,22 @@ fn path_ext(label: &str) -> Option<&'static str> {
             .unwrap_or(rest.len());
         let cand = &rest[..end];
         if let Some(k) = KNOWN.iter().find(|k| **k == cand) {
-            return Some(k);
+            out.push(k);
         }
     }
-    for k in KNOWN {
-        if low.contains(k) {
-            return Some(k);
+    if out.is_empty() {
+        // "EBOOT" names the file, not the extension: an EBOOT that has not been
+        // decrypted is a .bin, and that is the file the decrypter wants.
+        if low.contains("eboot") {
+            out.push("bin");
+        }
+        for k in KNOWN {
+            if !out.contains(&k) && low.contains(k) {
+                out.push(k);
+            }
         }
     }
-    None
+    out
 }
 
 /// True when the caption names a folder, so the picker should be a folder
@@ -657,10 +671,15 @@ fn draw_item_w(ui: &mut egui::Ui, item: &Item, st: &mut PanelState, w_hint: Opti
                             *v = p.to_string_lossy().to_string();
                         }
                     } else {
-                        let ext = path_ext(label);
+                        let exts = path_exts(label);
                         let mut dlg = rfd::FileDialog::new();
-                        if let Some(e) = ext {
-                            dlg = dlg.add_filter(format!("*.{e} files"), &[e]);
+                        if !exts.is_empty() {
+                            let name = exts
+                                .iter()
+                                .map(|e| format!("*.{e}"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            dlg = dlg.add_filter(format!("{name} files"), &exts);
                         }
                         dlg = dlg.add_filter("All files", &["*"]);
                         let picked = if *save { dlg.save_file() } else { dlg.pick_file() };
@@ -670,7 +689,7 @@ fn draw_item_w(ui: &mut egui::Ui, item: &Item, st: &mut PanelState, w_hint: Opti
                             // typed name keeps whatever was typed. The tool then
                             // writes a file with no extension and the next step
                             // cannot find it, so it is fixed here, once.
-                            let p = match (*save, ext) {
+                            let p = match (*save, exts.first().copied()) {
                                 (true, Some(e)) => ensure_ext(p, e),
                                 _ => p,
                             };
@@ -2565,16 +2584,28 @@ mod dialog_tests {
     /// because that is the only thing a `Path` control knows about itself.
     #[test]
     fn a_caption_naming_a_type_becomes_a_filter() {
-        assert_eq!(path_ext("Output PKG:"), Some("pkg"));
-        assert_eq!(path_ext("Output ISO:"), Some("iso"));
-        assert_eq!(path_ext("Output PBP:"), Some("pbp"));
-        assert_eq!(path_ext("Output ELF:"), Some("elf"));
-        assert_eq!(path_ext("PSN Game Package File (*.pkg):"), Some("pkg"));
-        assert_eq!(path_ext("Output file (*.xml):"), Some("xml"));
+        assert_eq!(path_exts("Output PKG:"), vec!["pkg"]);
+        assert_eq!(path_exts("Output ISO:"), vec!["iso"]);
+        assert_eq!(path_exts("Output PBP:"), vec!["pbp"]);
+        assert_eq!(path_exts("Output ELF:"), vec!["elf"]);
+        assert_eq!(path_exts("PSN Game Package File (*.pkg):"), vec!["pkg"]);
+        assert_eq!(path_exts("Output file (*.xml):"), vec!["xml"]);
         // Nothing named means nothing guessed: a wrong default extension makes
         // the dialog write `save.iso` when the tool wanted something else.
-        assert_eq!(path_ext("Output file:"), None);
-        assert_eq!(path_ext("Klicensee:"), None);
+        assert!(path_exts("Output file:").is_empty());
+        assert!(path_exts("Klicensee:").is_empty());
+    }
+
+    /// The decrypter's input caption names three kinds of file, and the file it
+    /// exists to open - an encrypted EBOOT.BIN - was the one the old
+    /// single-extension filter hid.
+    #[test]
+    fn a_caption_naming_several_types_offers_all_of_them() {
+        let exts = path_exts("Input EBOOT / SELF / SPRX:");
+        assert!(exts.contains(&"bin"), "{exts:?}");
+        assert!(exts.contains(&"self"), "{exts:?}");
+        assert!(exts.contains(&"sprx"), "{exts:?}");
+        assert_eq!(exts.first().copied(), Some("bin"));
     }
 
     /// The original panels mix file and folder outputs, and the caption is the
@@ -2621,7 +2652,7 @@ mod dialog_tests {
                         walk(right, open);
                     }
                     Item::Path { label, save: true, .. } => {
-                        if path_ext(label).is_none() && !wants_folder(label) {
+                        if path_exts(label).is_empty() && !wants_folder(label) {
                             open.push(*label);
                         }
                     }
