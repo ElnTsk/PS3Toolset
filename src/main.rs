@@ -12,8 +12,10 @@ mod psnlib;
 mod psnlib_mix;
 mod selfwriter;
 mod inspect;
+mod identity;
 mod update;
 mod updater;
+mod assoc;
 
 use eframe::egui;
 use std::path::PathBuf;
@@ -122,10 +124,94 @@ fn main() -> eframe::Result {
         }
     }
 
+    // Association maintenance from a shell, for a script or an installer that
+    // does not want to click. The File types page runs the same functions.
+    if argv.iter().any(|a| a == "--register")
+        || argv.iter().any(|a| a == "--unregister")
+        || argv.iter().any(|a| a == "--install-ext")
+        || argv.iter().any(|a| a == "--scan")
+    {
+        let removing = argv.iter().any(|a| a == "--unregister");
+        let forcing = argv.iter().any(|a| a == "--install-ext");
+        let scanning = argv.iter().any(|a| a == "--scan");
+        if removing {
+            match assoc::uninstall() {
+                Ok(()) => println!("removed every association key this toolset wrote"),
+                Err(e) => {
+                    eprintln!("ERROR: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        } else if scanning {
+            match assoc::scan_and_repair(&assoc::exe_path()) {
+                Ok(rows) if rows.is_empty() => {
+                    println!("nothing to repair: every association already points at this exe")
+                }
+                Ok(rows) => {
+                    println!("repointed {} extensions at this exe:", rows.len());
+                    for r in rows {
+                        println!("  {}", r);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("ERROR: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            let done = if forcing { assoc::install_force() } else { assoc::install() };
+            match done {
+                Ok(rows) => {
+                    println!(
+                        "{} {} extensions:",
+                        if forcing { "installed as default for" } else { "registered" },
+                        rows.len()
+                    );
+                    for r in rows {
+                        println!("  {}", r);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("ERROR: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        std::process::exit(0);
+    }
+
+    // `--data` prints the two folders and creates them if missing, which is
+    // what a support bundle or a bug report needs to name.
+    if argv.iter().any(|a| a == "--data") {
+        for note in assoc::ensure_layout() {
+            println!("{}", note);
+        }
+        println!("roaming: {}", assoc::roaming().map(|p| p.display().to_string()).unwrap_or_default());
+        println!("local:   {}", assoc::local().map(|p| p.display().to_string()).unwrap_or_default());
+        println!("keys:    {}", assoc::keys_path().display());
+        println!("exe:     {}", assoc::exe_path().display());
+        std::process::exit(0);
+    }
+
+    // Explorer hands a double-clicked file over as an ordinary argument, and
+    // the association command writes it quoted. `PS3OPEN` carries it to `App`,
+    // which picks the tool from the association table. A leading dash is a
+    // switch, never a path, so it is skipped here. `--hex` owns its own path
+    // and would otherwise be opened twice.
+    let hex_mode = argv.iter().any(|a| a == "--hex");
+    if !hex_mode && std::env::var("PS3OPEN").is_err() {
+        if let Some(p) = argv.iter().skip(1).find(|a| !a.starts_with('-')) {
+            std::env::set_var("PS3OPEN", p);
+        }
+    }
+
     // Explorer launch (no arguments) gets no console window. Anything run from a
-    // shell - --run, --list, help - keeps its console so output still lands.
-    // --hex is a GUI launch too: it just pre-loads a file into the editor.
-    if argv.len() < 2 || argv.iter().any(|a| a == "--hex") {
+    // shell - --run, --register, --data - keeps its console so output lands.
+    // --hex and a file handed over by Explorer are GUI launches: hide it.
+    if argv.len() < 2
+        || argv.iter().any(|a| a == "--hex")
+        || std::env::var("PS3OPEN").is_ok()
+    {
         hide_console();
     }
 
@@ -155,7 +241,11 @@ fn main() -> eframe::Result {
 /// One function so the taskbar, the title bar and the About panel cannot
 /// disagree about which build is running.
 fn window_title() -> String {
-    format!("PS3 All-in-One Toolset {}", update::release_label())
+    if update::TEST_BUILD {
+        format!("PS3 All-in-One Toolset {} - TEST BUILD", update::release_label())
+    } else {
+        format!("PS3 All-in-One Toolset {}", update::release_label())
+    }
 }
 
 /// The window icon, as raw RGBA baked at build time.
@@ -256,6 +346,10 @@ struct ToolRunner {
     auto_out: String,
     /// Set when the tool has a transcribed original-look panel.
     panel: Option<panels::PanelState>,
+    /// The console this session is running as. Attached when the runner is
+    /// opened from the window; `None` in the headless and test paths, which
+    /// never touch the licence tools.
+    identity: Option<identity::Identity>,
 }
 
 enum FieldValue {
@@ -289,7 +383,15 @@ impl ToolRunner {
                 panels::caption_bindings(&mut spec.items, &caption_map(tool.name));
                 panels::PanelState::seeded(&spec)
             }),
+            identity: None,
         }
+    }
+
+    /// Attach the session identity. The window passes it in when it opens a
+    /// runner; the capture and test paths leave it off.
+    fn with_identity(mut self, id: Option<identity::Identity>) -> Self {
+        self.identity = id;
+        self
     }
 
     fn run(&self) {
@@ -312,6 +414,25 @@ impl ToolRunner {
         *output.lock().unwrap() = String::new();
         *progress.lock().unwrap() = 0;
 
+        // The Liberator runs as a console, not as an anonymous process. Without
+        // the identity the run has no account to liberate for, and it would fail
+        // further down inside the crypto with a message about a missing key
+        // rather than a message about a missing setting.
+        if identity_required(&func) && self.identity.is_none() {
+            *running.lock().unwrap() = false;
+            *output.lock().unwrap() = "[Blocked] The PS3 Liberator runs as your console.\n\
+                 Set the console keys first: sidebar, bottom, \"Console keys...\".\n"
+                .to_string();
+            return;
+        }
+        // Stamped on every licence run so the output says which console it was
+        // for. Masked: the log gets copied into forum posts.
+        let stamp = self
+            .identity
+            .as_ref()
+            .filter(|_| identity_required(&func))
+            .map(|id| format!("Running as {}\n\n", id.footer_line()));
+
         thread::spawn(move || {
             let start = std::time::Instant::now();
             let progress_clone = progress.clone();
@@ -329,6 +450,9 @@ impl ToolRunner {
             let elapsed = start.elapsed().as_secs_f64();
 
             let mut o = output.lock().unwrap();
+            if let Some(s) = &stamp {
+                o.push_str(s);
+            }
             match result {
                 Ok(msg) => {
                     o.push_str(&msg);
@@ -341,6 +465,16 @@ impl ToolRunner {
             *running.lock().unwrap() = false;
         });
     }
+}
+
+/// True when a tool's work actually depends on the console identity - the EID
+/// root key and the PSN id.
+///
+/// One tool does: the Liberator. Everything else in the bundle works on files
+/// that carry their own keys, and gating those behind a prompt would be a gate
+/// for its own sake.
+fn identity_required(func: &str) -> bool {
+    matches!(func, "psn_liberate")
 }
 
 /// Why a tool cannot be launched from inside the toolset, or `None` if it can.
@@ -397,7 +531,7 @@ fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn F
                 | "liberate_avatar" => "",
                 other => other,
             };
-            let keys_file = get_tools_dir().join("scetool/data/keys");
+            let keys_file = assoc::keys_path();
 
             if !extra.is_empty() {
                 return match extra {
@@ -1008,7 +1142,7 @@ fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn F
             let cid = args.get(2).map(|s| s.as_str()).unwrap_or("");
             let keys = args.get(3).map(|s| s.as_str()).filter(|s| !s.is_empty())
                 .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| get_tools_dir().join("scetool/data/keys"));
+                .unwrap_or_else(|| assoc::keys_path());
             ps3lib::eboot_resign("e", Path::new(input), Path::new(output), cid, &keys, Some(progress))
                 .map_err(err)
         }
@@ -1025,7 +1159,7 @@ fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn F
             let out_path = decrypted_output_path(output);
             let keys = args.get(2).map(|s| s.as_str()).filter(|s| !s.is_empty())
                 .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| get_tools_dir().join("scetool/data/keys"));
+                .unwrap_or_else(|| assoc::keys_path());
             ps3lib::eboot_resign("d", Path::new(input), &out_path, "", &keys, Some(progress))
                 .map_err(err)
         }
@@ -1036,7 +1170,7 @@ fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn F
         "eboot_fw_list" => {
             let keys = args.first().filter(|s| !s.is_empty())
                 .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| get_tools_dir().join("scetool/data/keys"));
+                .unwrap_or_else(|| assoc::keys_path());
             ps3lib::eboot_fw_list(&keys).map_err(err)
         }
         "eboot_fw_resign" => {
@@ -1048,7 +1182,7 @@ fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn F
             let fw = args.get(3).map(|s| s.as_str()).unwrap_or("");
             let keys = args.get(4).filter(|s| !s.is_empty())
                 .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| get_tools_dir().join("scetool/data/keys"));
+                .unwrap_or_else(|| assoc::keys_path());
             ps3lib::eboot_resign_fw("e", Path::new(input), Path::new(output), cid, fw,
                                     &keys, Some(progress)).map_err(err)
         }
@@ -1307,7 +1441,7 @@ fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn F
             let output = args.get(1).ok_or("Missing output SELF")?;
             let klic = args.get(2).map(|s| s.trim()).unwrap_or("");
             let cid = args.get(3).map(|s| s.trim()).unwrap_or("");
-            let keys = get_tools_dir().join("scetool/data/keys");
+            let keys = assoc::keys_path();
             psnlib::resign_np_free(Path::new(input), Path::new(output), &keys,
                                    klic, cid, Some(progress)).map_err(err)
         }
@@ -1537,7 +1671,7 @@ fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn F
             let input = args.first().ok_or("Missing SELF or EDAT file")?;
             let keys = args.get(1).map(|s| s.as_str()).filter(|s| !s.is_empty())
                 .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| get_tools_dir().join("scetool/data/keys"));
+                .unwrap_or_else(|| assoc::keys_path());
             let wl = args.get(2).map(|s| s.as_str()).filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
             let sig = args.get(3).map(|s| s.as_str()).filter(|s| !s.is_empty());
             ps3lib::klic_brute(Path::new(input), &keys, wl.as_deref(), sig, ps3lib::BruteKind::Auto, Some(progress)).map_err(err)
@@ -1546,14 +1680,14 @@ fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn F
             let input = args.first().ok_or("Missing EDAT/SDAT file")?;
             let wl = args.get(1).map(|s| s.as_str()).filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
             let sig = args.get(2).map(|s| s.as_str()).filter(|s| !s.is_empty());
-            let keys = get_tools_dir().join("scetool/data/keys");
+            let keys = assoc::keys_path();
             ps3lib::klic_brute(Path::new(input), &keys, wl.as_deref(), sig, ps3lib::BruteKind::Edat, Some(progress)).map_err(err)
         }
         "eboot_brute" => {
             let input = args.first().ok_or("Missing EBOOT/SELF file")?;
             let keys = args.get(1).map(|s| s.as_str()).filter(|s| !s.is_empty())
                 .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| get_tools_dir().join("scetool/data/keys"));
+                .unwrap_or_else(|| assoc::keys_path());
             let wl = args.get(2).map(|s| s.as_str()).filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
             ps3lib::klic_brute(Path::new(input), &keys, wl.as_deref(), None, ps3lib::BruteKind::Eboot, Some(progress)).map_err(err)
         }
@@ -1562,7 +1696,7 @@ fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn F
             let output = args.get(1).ok_or("Missing output ELF path")?;
             let keys = args.get(2).map(|s| s.as_str()).filter(|s| !s.is_empty())
                 .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| get_tools_dir().join("scetool/data/keys"));
+                .unwrap_or_else(|| assoc::keys_path());
             let klic = args.get(3).map(|s| s.as_str()).unwrap_or("");
             ps3lib::self_decrypt(Path::new(input), Path::new(output), &keys, klic, Some(progress)).map_err(err)
         }
@@ -1580,7 +1714,7 @@ fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn F
                 .map(|s| s.eq_ignore_ascii_case("no"))
                 .unwrap_or(false);
             let text = if list.is_empty() {
-                ps3lib::RIP_DEFAULT_PATTERNS.to_string()
+                assoc::rip_patterns()
             } else {
                 std::fs::read_to_string(list).map_err(|e| format!("{}: {}", list, e))?
             };
@@ -2482,6 +2616,33 @@ struct Release {
 /// open the app to do. The build-level detail lives in the work notes.
 const CHANGELOG: &[Release] = &[
     Release {
+        version: "v1.0.2 Beta",
+        lede: "A double-click on a PKG, SELF or SFO now opens the right tool, and \
+               moving the exe no longer breaks it. Once you register the file types \
+               you never open the sidebar to look at a package again.",
+        groups: &[
+            (
+                "File types",
+                &[
+                    "Install extensions sets every PS3 file type to open with this toolset - PKG, SELF, SPRX, ELF, SFO, PUP, ISO, PSARC, EDAT, SDAT, RAP, RIF, PFD, save patch scripts and its own job files.",
+                    "Scan folder checks all fifteen against where the exe sits now and repoints the ones still naming an old path. If nothing is stale it writes nothing, so it is safe to click whenever you like.",
+                    "Moved or copied the exe? The same button reads Fix paths and puts every association back on this copy.",
+                    "Remove puts your previous handlers back - whatever opened those files before the toolset took them - and deletes every key it wrote.",
+                    "Per-user only. No admin prompt, no machine-wide keys, nothing else on the machine is touched.",
+                    "The old Default apps button is gone. It only opened a Windows settings page and did nothing this button does not do directly.",
+                ],
+            ),
+            (
+                "Opening a file",
+                &[
+                    "Double-click a PKG and the PKG Viewer opens on its own and fills the window - no sidebar, no category tree, no update gate.",
+                    "The slim bar along the top says PS3 All-in-One and holds one button back to the full toolset.",
+                    "The Back button that did nothing in that window is gone.",
+                ],
+            ),
+        ],
+    },
+    Release {
         version: "v1.0.1 Beta",
         lede: "Drag files onto the window, and the Eboot Decrypter now writes an \
                .ELF instead of handing back something called .BIN. Small release, \
@@ -2611,6 +2772,30 @@ struct App {
     /// When the feed was last polled. The pinger re-checks every 10 minutes so a
     /// freshly published build is picked up without a restart.
     last_check: std::time::Instant,
+    /// The EID root key and PSN id for this session. Asked for on launch by the
+    /// identity prompt and never written anywhere - see `identity` for why.
+    identity: Option<identity::Identity>,
+    /// Text the prompt is holding. Kept on `App` rather than inside the prompt
+    /// so closing and reopening it does not wipe a half-typed key.
+    identity_form: identity::Form,
+    /// The prompt is up. Starts true on a normal launch, and reopens from the
+    /// sidebar footer when a reader wants to correct a key.
+    identity_prompt: bool,
+    /// The File types window: register the toolset with Explorer, and show
+    /// where the editable files live.
+    show_filetypes: bool,
+    /// Last thing the File types page did, one line, so a register or remove
+    /// that failed is visible instead of silent.
+    filetypes_note: Option<String>,
+    /// One tool, nothing else. Set when Windows handed this process a file:
+    /// double-clicking a `.pkg` should show the PKG viewer, not a launcher with
+    /// a sidebar of twenty other tools and a category tree to navigate. The
+    /// full window is one button away.
+    focus: bool,
+    /// The window title has already been swapped to name the focused tool.
+    /// Sending the viewport command every frame would fight the OS caption
+    /// animation, and a title is set once per window.
+    focus_title: bool,
 }
 
 impl App {
@@ -2679,6 +2864,31 @@ impl App {
             }
             _ => None,
         };
+        // PS3KEYSHOT_OUT captures the identity prompt itself. The prompt is not
+        // drawn on a normal capture - it covers the page being captured - so it
+        // needs its own switch and its own output path.
+        let key_shot = std::env::var("PS3KEYSHOT_OUT")
+            .ok()
+            .filter(|p| !p.is_empty());
+        let shot = match &key_shot {
+            Some(p) => Some((String::new(), p.clone())),
+            None => shot,
+        };
+        // A capture of the prompt is a capture, so it must not also gate the
+        // window it is capturing.
+        //
+        // A file opened from Explorer also skips the prompt: double-clicking a
+        // .pkg is a request for the PKG viewer, and answering it with a console
+        // identity form asks for a key the viewer does not use. The only tool
+        // that needs the identity is the Liberator, so a job file that names it
+        // still gets asked, from the footer link, when it is actually run.
+        let opened_a_file = std::env::var("PS3OPEN").map_or(false, |p| !p.trim().is_empty());
+        let identity_prompt = key_shot.is_some()
+            || (!opened_a_file
+                && shot.is_none()
+                && std::env::var("PS3CAT").is_err()
+                && std::env::var("PS3WHATSNEW").is_err()
+                && std::env::var("PS3NOKEYS").is_err());
 
         // A capture wants the sidebar in the state a reader would leave it in
         // after navigating: the group holding the current page open, the rest
@@ -2712,7 +2922,7 @@ impl App {
             .and_then(|c| cats.iter().position(|x| *x == c.as_str()))
             .unwrap_or(0);
 
-        Self {
+        let mut app = Self {
             tools,
             categories: cats,
             groups,
@@ -2737,7 +2947,10 @@ impl App {
             // screenshot harness and for headless runs: a capture that hangs on
             // a socket is a broken harness, and a run that touches the network
             // is not a run.
-            update: if shot.is_none() && std::env::var("PS3AIO_NO_UPDATE_CHECK").is_err() {
+            update: if shot.is_none()
+                && !update::TEST_BUILD
+                && std::env::var("PS3AIO_NO_UPDATE_CHECK").is_err()
+            {
                 // Leftovers from the update that launched this process. Done
                 // here, once, before any panel can hold a handle to anything in
                 // that directory. Best effort - a locked file is not a reason
@@ -2752,7 +2965,63 @@ impl App {
             shot,
             shot_frames: 0,
             last_check: std::time::Instant::now(),
+            identity: None,
+            identity_form: identity::Form::default(),
+            // On every launch, because the key is per-console and this build
+            // never writes it down - there is nothing to remember it from. The
+            // screenshot harness and any environment-driven run skip it (a
+            // capture of the prompt tells you nothing about the page being
+            // captured), and PS3NOKEYS=1 skips it outright.
+            //
+            // PS3DROPKEY points the prompt at a key file, which is then loaded
+            // on the first frame exactly as a drop would load it. The drag
+            // itself is OS input and cannot be scripted, so this is the harness
+            // path for proving that a dropped file checks and passes.
+            identity_prompt,
+            // PS3FILETYPES opens the File types page, which is what a capture
+            // of the tab needs.
+            show_filetypes: std::env::var("PS3FILETYPES").is_ok(),
+            filetypes_note: None,
+            focus: opened_a_file && std::env::var("PS3FOCUS_OFF").is_err(),
+            focus_title: false,
+        };
+
+        // The data folder is created before anything can ask for a file in it.
+        // Notes from a first run are worth keeping but not worth a dialog: they
+        // name two files the reader can now edit.
+        for note in assoc::ensure_layout() {
+            eprintln!("data: {}", note);
         }
+
+        // `PS3OPEN` is set by `main` when Explorer handed us a path - the
+        // association command puts the file in `%1`. Opening it here means the
+        // tool is already on screen on frame one, not after a second click.
+        if let Ok(p) = std::env::var("PS3OPEN") {
+            if !p.trim().is_empty() {
+                let note = app.open_path(std::path::Path::new(&p));
+                eprintln!("open: {}", note);
+                // Focus only when a tool actually opened. A path with no
+                // extension still lands in the hex editor, which is a tool; a
+                // failed job file does not, and that launch shows the full
+                // window so the notice area is readable.
+                app.focus = app.open_runner.is_some();
+            }
+        }
+        app
+    }
+
+    /// A key file named by `PS3DROPKEY`, loaded before the first frame.
+    ///
+    /// Same function the drop handler calls - the point is to run the real
+    /// reader, not a rehearsal of it.
+    fn harness_drop_key(&mut self) {
+        let Ok(p) = std::env::var("PS3DROPKEY") else {
+            return;
+        };
+        if p.trim().is_empty() {
+            return;
+        }
+        let _ = self.identity_form.load_key_file(std::path::Path::new(&p));
     }
 
     /// Blocking update notice, drawn in place of the entire window.
@@ -2927,7 +3196,8 @@ impl App {
             else {
                 return;
             };
-            self.open_runner = Some(ToolRunner::new(&tool));
+            self.open_runner =
+                Some(ToolRunner::new(&tool).with_identity(self.identity.clone()));
             self.show_whats_new = false;
             if let Some(first) = dropped.first() {
                 let _ = hex_load_file(first);
@@ -3002,6 +3272,829 @@ impl App {
         );
         ctx.request_repaint();
     }
+
+    /// Open a file the way Explorer does: pick the tool from the association
+    /// table, open it, fill it with the path, and select its category so the
+    /// sidebar shows where the reader ended up.
+    ///
+    /// Returns one line describing what happened, for the notice area.
+    fn open_path(&mut self, p: &std::path::Path) -> String {
+        let p = p.to_path_buf();
+
+        // A job file names its own tool, so it is not in the table.
+        if p.extension()
+            .map(|e| e.to_string_lossy().eq_ignore_ascii_case(assoc::OURS))
+            .unwrap_or(false)
+        {
+            let job = match assoc::Job::from_file(&p) {
+                Ok(j) => j,
+                Err(e) => return format!("job file: {}", e),
+            };
+            let Some(tool) = self.tools.iter().find(|t| t.name == job.tool).cloned() else {
+                return format!("job file names '{}', which is not a tool", job.tool);
+            };
+            self.show_tool(&tool);
+            let mut note = format!("job: opened {}", tool.name);
+            if let Some(inn) = job.input.as_ref() {
+                if let Some(r) = self.open_runner.as_mut() {
+                    let _ = drop_fill_runner(r, std::path::Path::new(inn));
+                    note.push_str(" | in set");
+                }
+            }
+            if let Some(out) = job.output.as_ref() {
+                if let Some(r) = self.open_runner.as_mut() {
+                    note.push_str(if fill_output_field(r, out) { " | out set" } else { " | no out field" });
+                }
+            }
+            if job.run {
+                if let Some(r) = self.open_runner.as_ref() {
+                    r.run();
+                    note.push_str(" | running");
+                }
+            }
+            return note;
+        }
+
+        match assoc::tool_for_path(&p) {
+            Some(name) => {
+                let Some(tool) = self.tools.iter().find(|t| t.name == name).cloned() else {
+                    return format!(".{} maps to '{}', which this build does not have", p.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default(), name);
+                };
+                self.show_tool(&tool);
+                if let Some(r) = self.open_runner.as_mut() {
+                    if let Some(note) = drop_fill_runner(r, &p) {
+                        if let Ok(mut o) = r.output.lock() {
+                            *o = note;
+                        }
+                    }
+                }
+                format!("opened {} in {}", file_name(&p), name)
+            }
+            None => {
+                // Nothing claims it: the hex editor can show any file without
+                // knowing what it is, which is the only honest fallback.
+                if let Some(tool) = self.tools.iter().find(|t| t.native_func == "hex_editor").cloned() {
+                    self.show_tool(&tool);
+                    let note = hex_load_file(&p);
+                    return format!("{}: {}", file_name(&p), note);
+                }
+                format!("no tool for {}", file_name(&p))
+            }
+        }
+    }
+
+    /// Open a tool from the table and select the category it lives under.
+    fn show_tool(&mut self, tool: &ToolDef) {
+        self.open_runner = Some(ToolRunner::new(tool).with_identity(self.identity.clone()));
+        self.show_whats_new = false;
+        if let Some(i) = self.categories.iter().position(|c| *c == tool.category) {
+            self.selected_category = i;
+        }
+        for g in self.groups.iter_mut() {
+            if g.categories.iter().any(|c| *c == tool.category) {
+                g.open = true;
+            }
+        }
+    }
+
+    /// The File types page: what is registered, what it opens, and where the
+    /// two editable files live.
+    fn file_types_ui(&mut self, ui: &mut egui::Ui) {
+        let muted = egui::Color32::from_rgb(100, 116, 139);
+        let body = egui::Color32::from_rgb(148, 163, 184);
+        let good = egui::Color32::from_rgb(134, 239, 172);
+        let cyan = egui::Color32::from_rgb(34, 211, 238);
+
+        let live = assoc::is_installed();
+        let stale = assoc::is_stale();
+        let forced = assoc::forced_exts();
+
+        ui.label(
+            egui::RichText::new("Open a PS3 file with this toolset")
+                .size(14.0)
+                .strong()
+                .color(egui::Color32::from_rgb(226, 232, 240)),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new(
+                "Registers under HKEY_CURRENT_USER only - no admin prompt, no machine-wide keys. \
+                 A double-click on a registered file opens that one tool and nothing else: no sidebar, \
+                 no category tree. The full window is one click away.",
+            )
+            .size(11.0)
+            .color(body),
+        );
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("This exe").size(11.0).color(muted));
+            let exe = assoc::exe_path().display().to_string();
+            // Elided from the left: the tail of a path is the part that
+            // identifies the build, and the full string would push the window
+            // wider than the table below it.
+            let shown = elide_left(&exe, 62);
+            ui.label(
+                egui::RichText::new(if shown.is_empty() { "(unknown)".to_string() } else { shown })
+                    .size(11.0)
+                    .font(egui::FontId::monospace(11.0))
+                    .color(body),
+            )
+            .on_hover_text(exe);
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("State").size(11.0).color(muted));
+            if live {
+                ui.label(egui::RichText::new("registered for this exe").size(11.0).color(good));
+            } else if stale {
+                ui.label(
+                    egui::RichText::new("registered for another path - Fix paths repoints it here")
+                        .size(11.0)
+                        .color(egui::Color32::from_rgb(245, 158, 11)),
+                );
+            } else {
+                ui.label(egui::RichText::new("not registered").size(11.0).color(muted));
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Default").size(11.0).color(muted));
+            if forced.len() == assoc::KINDS.len() {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "all {} extensions open with this toolset",
+                        forced.len()
+                    ))
+                    .size(11.0)
+                    .color(good),
+                );
+            } else if !forced.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} of {} set to this toolset - Install extensions forces the rest",
+                        forced.len(),
+                        assoc::KINDS.len()
+                    ))
+                    .size(11.0)
+                    .color(egui::Color32::from_rgb(245, 158, 11)),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new("nothing yet - these files still open with whatever Windows chose")
+                        .size(11.0)
+                        .color(muted),
+                );
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let inst = ui.add(
+                egui::Button::new(egui::RichText::new("Install extensions").color(egui::Color32::WHITE).size(12.0))
+                    .fill(egui::Color32::from_rgb(34, 211, 238))
+                    .min_size(egui::vec2(150.0, 26.0)),
+            );
+            if inst.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if inst.clicked() {
+                self.filetypes_note = Some(match assoc::install_force() {
+                    Ok(rows) => format!(
+                        "installed: {} extensions now open with this toolset, one tool at a time",
+                        rows.len()
+                    ),
+                    Err(e) => format!("install failed: {}", e),
+                });
+            }
+            // Three states, one button. A healthy install gets a scan that
+            // repairs a moved exe without touching a single default; a
+            // registration pointing at another path gets the same scan, labelled
+            // for what it will do; nothing installed gets the offer-only
+            // registration. The cyan button beside this one is the only place
+            // defaults are ever taken.
+            let label = if live {
+                "Scan folder"
+            } else if stale {
+                "Fix paths"
+            } else {
+                "Install extensions"
+            };
+            let reg = ui.add(
+                egui::Button::new(egui::RichText::new(label).size(12.0))
+                    .min_size(egui::vec2(120.0, 26.0)),
+            );
+            if reg.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if reg.clicked() {
+                self.filetypes_note = Some(if live || stale {
+                    match assoc::scan_and_repair(&assoc::exe_path()) {
+                        Ok(rows) if rows.is_empty() => {
+                            "every association already points at this exe - nothing to fix"
+                                .to_string()
+                        }
+                        Ok(rows) => {
+                            format!("repointed {} extensions at this exe", rows.len())
+                        }
+                        Err(e) => format!("scan failed: {}", e),
+                    }
+                } else {
+                    match assoc::install() {
+                        Ok(rows) => format!("registered {} extensions", rows.len()),
+                        Err(e) => format!("register failed: {}", e),
+                    }
+                });
+            }
+            let rem = ui.add(
+                egui::Button::new(egui::RichText::new("Remove").size(12.0))
+                    .min_size(egui::vec2(90.0, 26.0)),
+            );
+            if rem.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if rem.clicked() {
+                self.filetypes_note = Some(match assoc::uninstall() {
+                    Ok(_) => "removed every key this wrote".to_string(),
+                    Err(e) => format!("remove failed: {}", e),
+                });
+            }
+        });
+        if let Some(note) = self.filetypes_note.clone() {
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new(note).size(10.5).color(body));
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("What each extension opens")
+                .size(12.0)
+                .strong()
+                .color(egui::Color32::from_rgb(226, 232, 240)),
+        );
+        ui.add_space(8.0);
+        // No inner scroll: all thirteen rows fit in 200 px, and a second
+        // scrollbar inside a window that already scrolls reads as more content
+        // than there is. The height is exactly what the rows take.
+        for k in assoc::KINDS {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(".{}", k.ext))
+                        .size(11.0)
+                        .font(egui::FontId::monospace(11.0))
+                        .color(cyan),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(if k.ours {
+                        "job file - this extension is ours".to_string()
+                    } else {
+                        k.tool.to_string()
+                    })
+                    .size(11.0)
+                    .color(body),
+                );
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.label(egui::RichText::new(k.label).size(10.0).color(muted));
+                    },
+                );
+            });
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("The two files you can edit")
+                .size(12.0)
+                .strong()
+                .color(egui::Color32::from_rgb(226, 232, 240)),
+        );
+        ui.label(
+            egui::RichText::new(
+                "Both are written on first launch and never overwritten. Delete one and the \
+                 next launch puts the built-in copy back.",
+            )
+            .size(10.5)
+            .color(body),
+        );
+        ui.add_space(4.0);
+        let roam = assoc::roaming();
+        if let Some(dir) = roam.clone() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("%APPDATA%\\PS3AIO")
+                        .size(11.0)
+                        .font(egui::FontId::monospace(11.0))
+                        .color(cyan),
+                );
+                ui.label(
+                    egui::RichText::new("roams with the profile, so it follows you between Windows logins")
+                        .size(10.0)
+                        .color(muted),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("keys.txt").size(11.0).color(body));
+                ui.label(
+                    egui::RichText::new("scetool key table - every keyset the self writer signs with")
+                        .size(10.0)
+                        .color(muted),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("rip.rip").size(11.0).color(body));
+                ui.label(
+                    egui::RichText::new("PS3RIP pattern list - what gets deleted from a backup")
+                        .size(10.0)
+                        .color(muted),
+                );
+            });
+            ui.add_space(4.0);
+            // "Open folder" rather than the path itself: the path is what
+            // pushed this button past the window edge, and it is already named
+            // in full by the two lines above it.
+            let folder = ui.add(
+                egui::Button::new(egui::RichText::new("Open folder").size(11.0))
+                    .min_size(egui::vec2(0.0, 24.0)),
+            );
+            if folder.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if folder.clicked() {
+                let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+            }
+            folder.on_hover_text(dir.display().to_string());
+        }
+        if let Some(dir) = assoc::local() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("%LOCALAPPDATA%\\PS3AIO\\logs")
+                        .size(10.0)
+                        .font(egui::FontId::monospace(10.0))
+                        .color(muted),
+                );
+                if ui
+                    .add(egui::Button::new(egui::RichText::new("open").size(10.0))
+                        .fill(egui::Color32::TRANSPARENT)
+                        .stroke(egui::Stroke::NONE))
+                    .clicked()
+                {
+                    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                }
+            });
+        }
+
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(
+                "A .ps3aio job file is four lines:  tool=SFO Editor / in=... / out=... / run=1",
+            )
+            .size(10.0)
+            .color(muted),
+        );
+    }
+
+    /// The console identity prompt: the EID root key and the PSN id, asked for
+    /// once per launch.
+    ///
+    /// Drawn in place of the whole window, like the update gate and for the same
+    /// reason - a modal over working controls invites clicking the controls. The
+    /// toolset has not been built yet on the frame this paints, so there is
+    /// nothing to click through to.
+    ///
+    /// Both fields validate live. The EID key is checked properly (length,
+    /// alphabet, placeholder) because a wrong-shaped key fails later and
+    /// somewhere less obvious; the PSN id gets the same shape check and nothing
+    /// more, because there is nothing more to check - no checksum, no reference.
+    ///
+    /// `Skip` exists because half the tools in here have nothing to do with
+    /// licences. Blocking an unpacker behind a console key would be a gate for
+    /// its own sake.
+    fn show_identity_prompt(&mut self, ctx: &egui::Context) {
+        let bg = egui::Color32::from_rgb(15, 23, 42);
+        ctx.layer_painter(egui::LayerId::background())
+            .rect_filled(ctx.screen_rect(), 0.0, bg);
+
+        // A file dropped while the prompt is up is a key file. Nothing else on
+        // this screen takes one, so there is no routing to do: an `eid_root_key`
+        // dump dropped anywhere on the prompt lands in the EID field.
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        for p in dropped {
+            let _ = self.identity_form.load_key_file(&p);
+        }
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+
+        let mut done = false;
+        let mut skipped = false;
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(bg))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space((ui.available_height() * 0.10).max(20.0));
+                    ui.label(
+                        egui::RichText::new("Console identity")
+                            .size(26.0)
+                            .strong()
+                            .color(egui::Color32::from_rgb(248, 250, 252)),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "The EID root key and PSN id the licence tools run on.",
+                        )
+                        .size(13.0)
+                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Checked for format only. Nothing is sent anywhere and nothing is written to disk.",
+                        )
+                        .size(11.0)
+                        .color(egui::Color32::from_rgb(100, 116, 139)),
+                    );
+                    ui.add_space(18.0);
+
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(20, 29, 46))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgba_unmultiplied(34, 211, 238, 110),
+                        ))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(22, 20))
+                        .show(ui, |ui| {
+                            ui.set_width(560.0);
+                            // The heading above is centred; the card's contents
+                            // are not. A centred caption sitting over a
+                            // full-width field reads as a layout mistake.
+                            ui.with_layout(
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+
+                            // -- EID root key ---------------------------------
+                            // The dump is a file, so the file is the control.
+                            // No hex box: nobody types 96 digits, and a field
+                            // the reader is expected to drag onto was a box
+                            // pretending to be a slot. This is the slot.
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("EID root key")
+                                        .size(12.0)
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(226, 232, 240)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if hovering {
+                                            ui.label(
+                                                egui::RichText::new("release to load it")
+                                                    .size(11.0)
+                                                    .color(egui::Color32::from_rgb(34, 211, 238)),
+                                            );
+                                        } else if self.identity_form.key_file.is_none() {
+                                            ui.label(
+                                                egui::RichText::new("drop it anywhere")
+                                                    .size(11.0)
+                                                    .color(egui::Color32::from_rgb(100, 116, 139)),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                            let (well_fill, well_stroke) = if hovering {
+                                (
+                                    egui::Color32::from_rgb(22, 78, 99),
+                                    egui::Color32::from_rgb(34, 211, 238),
+                                )
+                            } else if self.identity_form.key_file.is_some() {
+                                (
+                                    egui::Color32::from_rgb(17, 32, 26),
+                                    egui::Color32::from_rgba_unmultiplied(134, 239, 172, 120),
+                                )
+                            } else {
+                                (
+                                    egui::Color32::from_rgb(17, 24, 39),
+                                    egui::Color32::from_rgba_unmultiplied(71, 85, 105, 160),
+                                )
+                            };
+                            let mut browsed: Option<std::path::PathBuf> = None;
+                            let mut cleared = false;
+                            egui::Frame::NONE
+                                .fill(well_fill)
+                                .stroke(egui::Stroke::new(1.0, well_stroke))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        // Left: which file is in, or what to
+                                        // do. Never the key - this window gets
+                                        // screenshotted.
+                                        match self.identity_form.key_file.clone() {
+                                            Some(name) => {
+                                                ui.label(
+                                                    egui::RichText::new(name)
+                                                        .size(12.0)
+                                                        .font(egui::FontId::monospace(12.0))
+                                                        .color(egui::Color32::from_rgb(
+                                                            134, 239, 172,
+                                                        )),
+                                                );
+                                            }
+                                            None => {
+                                                ui.label(
+                                                    egui::RichText::new(if hovering {
+                                                        "release to load the key file"
+                                                    } else {
+                                                        "drop eid_root_key.bin here"
+                                                    })
+                                                    .size(11.5)
+                                                    .font(egui::FontId::monospace(11.5))
+                                                    .color(egui::Color32::from_rgb(
+                                                        148, 163, 184,
+                                                    )),
+                                                );
+                                            }
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let dots = ui.add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("browse...")
+                                                            .size(11.0)
+                                                            .color(egui::Color32::from_rgb(
+                                                                148, 163, 184,
+                                                            )),
+                                                    )
+                                                    .fill(egui::Color32::TRANSPARENT)
+                                                    .stroke(egui::Stroke::NONE),
+                                                );
+                                                if dots.hovered() {
+                                                    ui.ctx().set_cursor_icon(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                }
+                                                if dots.clicked() {
+                                                    browsed = rfd::FileDialog::new()
+                                                        .add_filter(
+                                                            "eid_root_key",
+                                                            &["bin", "key", "dat", "txt", ""],
+                                                        )
+                                                        .add_filter("All files", &["*"])
+                                                        .pick_file();
+                                                }
+                                                if self.identity_form.key_file.is_some() {
+                                                    let x = ui.add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new("clear")
+                                                                .size(11.0)
+                                                                .color(egui::Color32::from_rgb(
+                                                                    100, 116, 139,
+                                                                )),
+                                                        )
+                                                        .fill(egui::Color32::TRANSPARENT)
+                                                        .stroke(egui::Stroke::NONE),
+                                                    );
+                                                    if x.clicked() {
+                                                        cleared = true;
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            if let Some(p) = browsed {
+                                let _ = self.identity_form.load_key_file(&p);
+                            }
+                            if cleared {
+                                self.identity_form.eid.clear();
+                                self.identity_form.key_file = None;
+                                self.identity_form.key_error = None;
+                            }
+                            // Passed, or what is wrong with it.
+                            identity_status_line(ui, self.identity_form.eid_status().as_ref());
+                            // A refused file says why, in the same red as the
+                            // field status. The status line cannot carry this
+                            // one: the field is still empty after a bad read.
+                            if let Some(e) = self.identity_form.key_error.clone() {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(e)
+                                            .size(11.0)
+                                            .color(egui::Color32::from_rgb(248, 113, 113)),
+                                    );
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("dismiss").size(10.5),
+                                            )
+                                            .fill(egui::Color32::TRANSPARENT)
+                                            .stroke(egui::Stroke::NONE),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.identity_form.key_error = None;
+                                    }
+                                });
+                            }
+                            ui.add_space(14.0);
+
+                            // -- PSN id ---------------------------------------
+                            ui.label(
+                                egui::RichText::new("PSN id")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(226, 232, 240)),
+                            );
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.identity_form.psn)
+                                    .font(egui::TextStyle::Monospace)
+                                    .hint_text("16 hex digits")
+                                    .desired_width(ui.available_width()),
+                            );
+                            identity_status_line(ui, self.identity_form.psn_status().as_ref());
+
+                            ui.add_space(16.0);
+                            ui.separator();
+                            ui.add_space(12.0);
+
+                            let ready = self.identity_form.ready();
+                            ui.horizontal(|ui| {
+                                let go = ui.add_enabled(
+                                    ready,
+                                    egui::Button::new(
+                                        egui::RichText::new("Continue").size(13.0).strong(),
+                                    )
+                                    .min_size(egui::vec2(120.0, 30.0))
+                                    .corner_radius(6),
+                                );
+                                if go.clicked() {
+                                    done = true;
+                                }
+                                ui.add_space(10.0);
+                                let skip = ui.add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Skip for now")
+                                            .size(12.0)
+                                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                                    )
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .corner_radius(6),
+                                );
+                                if skip.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if skip.clicked() {
+                                    skipped = true;
+                                }
+                                if !ready {
+                                    ui.add_space(12.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Both fields have to pass before Continue opens.",
+                                        )
+                                        .size(10.5)
+                                        .color(egui::Color32::from_rgb(100, 116, 139)),
+                                    );
+                                }
+                            });
+                            // Two things a good key can do that no field can:
+                            // come back out as the file every other PS3 tool
+                            // takes, and hand over the PSN id for a paste.
+                            let key_out = self.identity_form.key_bytes();
+                            let psn_ready = identity::check_psn_id(&self.identity_form.psn).is_ok();
+                            if key_out.is_some() || psn_ready {
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    if let Some(bytes) = key_out.clone() {
+                                        let save = ui.add(
+                                            egui::Button::new(
+                                                egui::RichText::new(format!(
+                                                    "Save as eid_root_key.bin ({} bytes)",
+                                                    bytes.len()
+                                                ))
+                                                .size(11.0)
+                                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                                            )
+                                            .fill(egui::Color32::TRANSPARENT)
+                                            .stroke(egui::Stroke::new(
+                                                1.0,
+                                                egui::Color32::from_rgba_unmultiplied(
+                                                    71, 85, 105, 150,
+                                                ),
+                                            ))
+                                            .corner_radius(5),
+                                        );
+                                        if save.hovered() {
+                                            ui.ctx()
+                                                .set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if save.clicked() {
+                                            if let Some(p) = rfd::FileDialog::new()
+                                                .set_file_name("eid_root_key.bin")
+                                                .add_filter("EID root key", &["bin"])
+                                                .save_file()
+                                            {
+                                                match std::fs::write(&p, &bytes) {
+                                                    Ok(()) => {
+                                                        self.identity_form.key_file = Some(
+                                                            p.file_name()
+                                                                .and_then(|s| s.to_str())
+                                                                .unwrap_or("eid_root_key.bin")
+                                                                .to_string(),
+                                                        );
+                                                        self.identity_form.key_error = None;
+                                                    }
+                                                    Err(e) => {
+                                                        self.identity_form.key_error = Some(
+                                                            format!("Could not write {}: {}", p.display(), e),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if psn_ready {
+                                        let copy = ui.add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Copy PSN id")
+                                                    .size(11.0)
+                                                    .color(egui::Color32::from_rgb(148, 163, 184)),
+                                            )
+                                            .fill(egui::Color32::TRANSPARENT)
+                                            .stroke(egui::Stroke::new(
+                                                1.0,
+                                                egui::Color32::from_rgba_unmultiplied(
+                                                    71, 85, 105, 150,
+                                                ),
+                                            ))
+                                            .corner_radius(5),
+                                        );
+                                        if copy.hovered() {
+                                            ui.ctx()
+                                                .set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if copy.clicked() {
+                                            if let Ok(p) =
+                                                identity::check_psn_id(&self.identity_form.psn)
+                                            {
+                                                ui.ctx().copy_text(p);
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                            }
+                        );
+                        });
+                    // Escape skips. The prompt is dismissible on purpose: a
+                    // reader who hit it by accident should not have to type a
+                    // key to get back to the toolset they already have.
+                    ui.ctx().input(|i| {
+                        if i.key_pressed(egui::Key::Escape) {
+                            skipped = true;
+                        }
+                    });
+                });
+            });
+
+        if done {
+            match self.identity_form.commit() {
+                Ok(id) => {
+                    // A runner already on screen belongs to the window, not to
+                    // the prompt, so it has to be told about a corrected key -
+                    // otherwise the reader fixes the key and the open panel
+                    // keeps refusing to run.
+                    if let Some(r) = self.open_runner.as_mut() {
+                        r.identity = Some(id.clone());
+                    }
+                    self.identity = Some(id);
+                }
+                // Statuses under the fields already say what is wrong; the
+                // button only enabled because both checked clean, so this arm
+                // is unreachable and stays empty rather than inventing a dialog.
+                Err(_) => return,
+            }
+        }
+        if done || skipped {
+            self.identity_prompt = false;
+        }
+    }
 }
 
 /// Write an egui frame grab as a 24-bit BMP (no image crate in the tree).
@@ -3038,8 +4131,112 @@ fn write_bmp(path: &str, img: &egui::ColorImage) -> std::io::Result<()> {
     f.flush()
 }
 
+/// One status line under an identity field. Reserves its height when there is
+/// nothing to say, so the two field blocks do not jump as the reader types.
+fn identity_status_line(ui: &mut egui::Ui, status: Option<&identity::Status>) {
+    let (text, color) = match status {
+        None => (
+            " ".to_string(),
+            egui::Color32::from_rgb(100, 116, 139),
+        ),
+        Some(s) if s.ok => (
+            s.text.clone(),
+            egui::Color32::from_rgb(134, 239, 172),
+        ),
+        Some(s) => (
+            s.text.clone(),
+            egui::Color32::from_rgb(248, 113, 113),
+        ),
+    };
+    ui.label(egui::RichText::new(text).size(11.0).color(color));
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // The identity prompt is ahead of everything, including the update gate:
+        // it is the first-run screen, it asks once, and nothing behind it has
+        // been built yet so there is nothing to click through to.
+        if self.identity_prompt {
+            self.harness_drop_key();
+            self.show_identity_prompt(ctx);
+            // The prompt is a capture target itself, so the harness still gets
+            // its frame on the way out.
+            self.shot_tick(ctx);
+            return;
+        }
+
+        // Windows handed this process a file: one tool is the whole window.
+        //
+        // No sidebar, no category tree, no What's New, and no update gate in
+        // front of the tool the reader asked for - a double-click on a .pkg is
+        // a request for the PKG viewer, and answering it with a launcher plus a
+        // changelog is the behaviour this mode exists to kill. Back and Close
+        // both end the process; the full window is one explicit click away.
+        if self.focus && self.open_runner.is_some() {
+            if !self.focus_title {
+                if let Some(r) = self.open_runner.as_ref() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                        "{} - PS3 All-in-One Toolset",
+                        r.tool_name
+                    )));
+                }
+                self.focus_title = true;
+            }
+            egui::TopBottomPanel::top("focus_bar")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(15, 23, 42))
+                        .inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 6 }),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("PS3 All-in-One")
+                                .color(egui::Color32::from_rgb(148, 163, 184))
+                                .size(12.0),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Full toolset")
+                                            .color(egui::Color32::from_rgb(148, 163, 184))
+                                            .size(11.0),
+                                    )
+                                    .fill(egui::Color32::TRANSPARENT),
+                                )
+                                .clicked()
+                            {
+                                self.focus = false;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Title(window_title()));
+                            }
+                        });
+                    });
+                });
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(15, 23, 42))
+                        .inner_margin(24.0),
+                )
+                .show(ctx, |ui| {
+                    let shot = self.shot.is_some();
+                    let close =
+                        show_runner_mode(ui, self.open_runner.as_mut().unwrap(), shot, true);
+                    if close {
+                        // Back in a focused window means back to the toolset,
+                        // not "kill the process mid-run". The titlebar X is the
+                        // way out of the whole thing.
+                        self.focus = false;
+                        self.focus_title = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Title(window_title()));
+                    }
+                });
+            self.show_drop_overlay(ctx);
+            self.shot_tick(ctx);
+            return;
+        }
+
         // The gate is the first thing built, before the sidebar, before the
         // tools. If the feed names a newer build the rest of the window is never
         // constructed - a stale build with a notice on top of working controls
@@ -3167,7 +4364,11 @@ impl eframe::App for App {
                         for line in [
                             "Updated to Rust by <ElonTusk>".to_string(),
                             format!("{} tools loaded", self.tools.len()),
-                            format!("build {}", update::release_label()),
+                            if update::TEST_BUILD {
+                                format!("build {} (TEST)", update::release_label())
+                            } else {
+                                format!("build {}", update::release_label())
+                            },
                         ] {
                             ui.label(egui::RichText::new(line).color(muted).size(10.0));
                         }
@@ -3246,6 +4447,31 @@ impl eframe::App for App {
                         }
 
                         ui.add_space(2.0);
+                        // Console identity. Green when both values passed, muted
+                        // when the prompt was skipped - and clickable either
+                        // way, because a key typed once and mistyped cannot be
+                        // corrected any other way now that nothing is stored.
+                        let keys_text = match &self.identity {
+                            Some(id) => id.footer_line(),
+                            None => "Console keys not set".to_string(),
+                        };
+                        let keys_col = match &self.identity {
+                            Some(_) => good,
+                            None => muted,
+                        };
+                        let keys = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(keys_text).color(keys_col).size(10.0),
+                            )
+                            .sense(egui::Sense::click()),
+                        );
+                        if keys.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if keys.clicked() {
+                            self.identity_prompt = true;
+                        }
+
                         // Opens every third-party author the bundle stands on.
                         let credits = ui.add(
                             egui::Label::new(
@@ -3258,6 +4484,30 @@ impl eframe::App for App {
                         }
                         if credits.clicked() {
                             self.show_credits = true;
+                        }
+
+                        // Explorer integration and the two editable files. The
+                        // label says what state it is in, so a reader who
+                        // double-clicked a file and got a window instead knows
+                        // why without opening the page.
+                        let ft_text = if assoc::is_installed() {
+                            "File types... (registered)"
+                        } else if assoc::is_stale() {
+                            "File types... (fix paths)"
+                        } else {
+                            "File types..."
+                        };
+                        let ft = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(ft_text).color(link_col).size(10.0),
+                            )
+                            .sense(egui::Sense::click()),
+                        );
+                        if ft.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if ft.clicked() {
+                            self.show_filetypes = true;
                         }
                     });
 
@@ -3366,7 +4616,8 @@ impl eframe::App for App {
                 });
 
                 if let Some(tool) = launch {
-                    self.open_runner = Some(ToolRunner::new(&tool));
+                    self.open_runner =
+                Some(ToolRunner::new(&tool).with_identity(self.identity.clone()));
                 }
             });
 
@@ -3448,12 +4699,45 @@ impl eframe::App for App {
             }
         }
 
+        // File types window, opened from the sidebar footer next to the
+        // credits. Registering with Explorer is the one thing in the toolset
+        // that writes outside its own process, so it is a page the reader
+        // opens on purpose, with the exact keys it touches listed on it.
+        if self.show_filetypes {
+            let mut open = true;
+            egui::Window::new("File types")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(560.0)
+                .default_height(520.0)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| self.file_types_ui(ui));
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                open = false;
+            }
+            if !open {
+                self.show_filetypes = false;
+            }
+        }
+
         // Drop overlay, painted above everything else while a file is held over
         // the window. Drawn after the credits window so it covers it too.
         self.show_drop_overlay(ctx);
 
         // Screenshot harness: let the panel settle, ask egui for one frame,
         // write it out and leave.
+        self.shot_tick(ctx);
+    }
+}
+
+impl App {
+    /// One frame of the screenshot harness.
+    ///
+    /// Pulled out of `update`'s tail because a capture has to be able to run on
+    /// a frame that returned early - the identity prompt owns the whole window
+    /// and is itself a capture target.
+    fn shot_tick(&mut self, ctx: &egui::Context) {
         if let Some((_, out)) = self.shot.clone() {
             ctx.request_repaint();
             self.shot_frames += 1;
@@ -6307,11 +7591,30 @@ fn hex_patch_text(row: &crate::inspect::Row) -> String {
 /// Wiring happens in two places: the explicit table, and nothing else. Panels
 /// that do not name the tool's inputs keep them for the fallback field list.
 fn show_runner(ui: &mut egui::Ui, runner: &mut ToolRunner, for_shot: bool) -> bool {
+    show_runner_mode(ui, runner, for_shot, false)
+}
+
+/// `focused` is the answer to "did Windows hand this process a file". In that
+/// case there is no sidebar to go back to, so a Back arrow would be a button
+/// with nothing behind it - and the top bar already carries the one way out.
+fn show_runner_mode(
+    ui: &mut egui::Ui,
+    runner: &mut ToolRunner,
+    for_shot: bool,
+    focused: bool,
+) -> bool {
     let mut close = false;
     ui.horizontal(|ui| {
-        if ui.add(egui::Button::new(
-            egui::RichText::new("<< Back").color(egui::Color32::from_rgb(148, 163, 184))
-        ).fill(egui::Color32::TRANSPARENT)).clicked() {
+        if !focused
+            && ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new("<< Back").color(egui::Color32::from_rgb(148, 163, 184)),
+                    )
+                    .fill(egui::Color32::TRANSPARENT),
+                )
+                .clicked()
+        {
             close = true;
         }
         ui.heading(egui::RichText::new(&runner.tool_name).color(egui::Color32::WHITE).size(18.0));
@@ -6319,15 +7622,15 @@ fn show_runner(ui: &mut egui::Ui, runner: &mut ToolRunner, for_shot: bool) -> bo
     ui.add_space(12.0);
 
     // Every page that can take a dropped file says so, on the page. The drop
-    // handler works without this banner, but a feature nobody can see is a
+    // handler works without this zone, but a feature nobody can see is a
     // feature nobody uses - the fields look like they only take a typed path.
     //
     // The hex editor is the exception: its whole body is empty until a file is
-    // loaded, so it puts the same words in the middle of that empty space
-    // instead of a strip at the top. Two hints on one page would read like a
+    // loaded, so it puts the same words in the middle of that dead space
+    // instead of a box at the top. Two hints on one page would read like a
     // form with a sticker on it.
     if runner.native_func != "hex_editor" {
-        drop_hint_strip(ui, runner);
+        drop_zone(ui, runner);
     }
 
     // The hex editor owns its own surface: it is not a form, has no fields and
@@ -6508,7 +7811,8 @@ fn show_runner(ui: &mut egui::Ui, runner: &mut ToolRunner, for_shot: bool) -> bo
 // a Dir field, or to a File field whose caption says it takes a folder; a file
 // never goes to a Dir field.
 
-/// A page can take a drop when it has a field that holds a path. The hex editor
+/// A page can take a drop when it can hold a path somewhere - in a `FieldDef`,
+/// or in a browse box that only exists in the transcribed panel. The hex editor
 /// and the SFO editor keep their path in their own state rather than in a
 /// `FieldDef`, so they are named here.
 fn takes_drop(runner: &ToolRunner) -> bool {
@@ -6516,6 +7820,9 @@ fn takes_drop(runner: &ToolRunner) -> bool {
         || runner.fields.iter().any(|(d, _)| {
             matches!(d.kind, FieldKind::File(_) | FieldKind::Dir | FieldKind::Save(_))
         })
+        || panels::panel_for(&runner.tool_name)
+            .map(|spec| !panels::path_items(&spec).is_empty())
+            .unwrap_or(false)
 }
 
 /// What the banner on the page says, from the shape of the page rather than
@@ -6557,52 +7864,94 @@ fn drop_text_for(
     }
 }
 
+/// Which kinds of path a page has room for, counting the panel's browse boxes
+/// as well as the runner's fields. The banner is written from this, so a page
+/// whose only browse box lives in the panel still says what it takes.
+fn drop_kinds(runner: &ToolRunner) -> (bool, bool) {
+    let mut file = runner
+        .fields
+        .iter()
+        .any(|(d, _)| matches!(d.kind, FieldKind::File(_) | FieldKind::Save(_)));
+    let mut dir = runner
+        .fields
+        .iter()
+        .any(|(d, _)| matches!(d.kind, FieldKind::Dir));
+    if let Some(spec) = panels::panel_for(&runner.tool_name) {
+        for (_, label, save, _) in panels::path_items(&spec) {
+            if save {
+                file = true;
+            } else if panels::label_wants_folder(label) {
+                dir = true;
+            } else {
+                file = true;
+            }
+        }
+    }
+    (file, dir)
+}
+
 fn drop_banner_text(runner: &ToolRunner) -> Option<(&'static str, &'static str)> {
     if !takes_drop(runner) {
         return None;
     }
-    let has_file = runner
-        .fields
-        .iter()
-        .any(|(d, _)| matches!(d.kind, FieldKind::File(_) | FieldKind::Save(_)));
-    let has_dir = runner
-        .fields
-        .iter()
-        .any(|(d, _)| matches!(d.kind, FieldKind::Dir));
+    let (has_file, has_dir) = drop_kinds(runner);
     drop_text_for(&runner.native_func, has_file, has_dir)
 }
 
-/// The banner itself. Drawn above the form on every page that takes a drop, so
-/// the affordance is visible instead of implied by a text box that looks typed.
-fn drop_hint_strip(ui: &mut egui::Ui, runner: &ToolRunner) {
+/// The drop zone itself.
+///
+/// A panel rather than a line of text: on every page that takes a drop, the
+/// top of the page carries a box the size of a button row, framed in the same
+/// cyan the app uses for live controls. While files are held over the window it
+/// fills in and thickens, so a reader who is mid-drag can see the page is armed
+/// before they let go. The line inside names what the release will do.
+fn drop_zone(ui: &mut egui::Ui, runner: &ToolRunner) {
     let Some((line, sub)) = drop_banner_text(runner) else {
         return;
     };
-    egui::Frame::NONE
-        .fill(egui::Color32::from_rgb(12, 24, 34))
-        .stroke(egui::Stroke::new(
-            1.0,
-            egui::Color32::from_rgba_unmultiplied(34, 211, 238, 140),
-        ))
-        .corner_radius(egui::CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(
-                    egui::RichText::new(line)
-                        .color(egui::Color32::from_rgb(226, 232, 240))
-                        .size(13.0)
-                        .strong(),
-                );
-                ui.label(
-                    egui::RichText::new(sub)
-                        .color(egui::Color32::from_rgb(100, 116, 139))
-                        .size(11.0),
-                );
-            });
-        });
-    ui.add_space(8.0);
+    let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+
+    let width = ui.available_width().max(240.0);
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(width, 58.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    let (fill, edge, weight) = if hovering {
+        (
+            egui::Color32::from_rgb(12, 48, 62),
+            egui::Color32::from_rgb(34, 211, 238),
+            2.0,
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(11, 22, 32),
+            egui::Color32::from_rgba_unmultiplied(34, 211, 238, 120),
+            1.5,
+        )
+    };
+    painter.rect_filled(rect, 8.0, fill);
+    painter.rect_stroke(
+        rect,
+        8.0,
+        egui::Stroke::new(weight, edge),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center() - egui::vec2(0.0, 9.0),
+        egui::Align2::CENTER_CENTER,
+        line,
+        egui::FontId::proportional(14.5),
+        egui::Color32::from_rgb(226, 232, 240),
+    );
+    painter.text(
+        rect.center() + egui::vec2(0.0, 11.0),
+        egui::Align2::CENTER_CENTER,
+        sub,
+        egui::FontId::proportional(11.5),
+        egui::Color32::from_rgb(100, 116, 139),
+    );
+
+    ui.add_space(10.0);
 }
 
 /// The hex editor's empty body, as a drop target.
@@ -6686,6 +8035,10 @@ fn drop_field_is_empty(fv: &FieldValue) -> bool {
     }
 }
 
+/// The field-only rule, kept as the documented contract the field tests pin.
+/// The live router is `drop_targets`, which ranks panel boxes and fields in one
+/// list; this is the same ranking with the panel left out.
+#[cfg(test)]
 fn drop_target_field(fields: &[(FieldDef, FieldValue)], is_dir: bool) -> Option<usize> {
     let mut best: Option<(u8, u8, usize)> = None;
     for (ix, (fdef, fval)) in fields.iter().enumerate() {
@@ -6705,6 +8058,114 @@ fn panel_text_id_for(tool: &str, label: &str) -> Option<&'static str> {
         PanelBind::Text { field, id } if *field == label => Some(*id),
         _ => None,
     })
+}
+
+/// The reverse of `panel_text_id_for`: the `FieldDef` label a panel box feeds,
+/// when that box is wired at all.
+fn panel_field_for(tool: &str, id: &str) -> Option<&'static str> {
+    panel_bindings(tool).iter().find_map(|b| match b {
+        PanelBind::Text { field, id: fid } if *fid == id => Some(*field),
+        _ => None,
+    })
+}
+
+/// One place a dropped path can land.
+///
+/// A panel browse box and its `FieldDef` are the same input seen twice, so a
+/// target can name both and the fill writes both. A box with no binding names
+/// only the panel id; a field with no box names only the field.
+struct DropTarget {
+    rank: u8,
+    filled: bool,
+    order: usize,
+    panel_id: Option<&'static str>,
+    field_ix: Option<usize>,
+}
+
+/// Every place on the open page a path could land, in the order the page draws
+/// them, best first when ranked by `(rank, filled, order)`.
+///
+/// The panel comes first because it is what the reader is looking at: a box
+/// drawn on the panel but missing from `panel_bindings` used to be invisible to
+/// the drop router, so the path went into a field that was drawn underneath it
+/// and the box the reader aimed at stayed empty.
+fn drop_targets(
+    runner: &ToolRunner,
+    is_dir: bool,
+    spec: Option<&panels::PanelSpec>,
+) -> Vec<DropTarget> {
+    let mut out: Vec<DropTarget> = Vec::new();
+    let mut covered: Vec<usize> = Vec::new();
+
+    if let Some(spec) = spec {
+        for (id, label, save, def) in panels::path_items(spec) {
+            let rank = if save {
+                // A Save box is an output: a file can still go there when
+                // nothing else is open, a folder never does.
+                if is_dir {
+                    continue;
+                }
+                1
+            } else if is_dir {
+                if panels::label_wants_folder(label) {
+                    0
+                } else {
+                    continue;
+                }
+            } else {
+                0
+            };
+            let field_ix = panel_field_for(&runner.tool_name, id)
+                .and_then(|l| runner.fields.iter().position(|(d, _)| d.label == l));
+            if let Some(ix) = field_ix {
+                covered.push(ix);
+            }
+            let filled = !def.trim().is_empty()
+                || runner
+                    .panel
+                    .as_ref()
+                    .map(|st| !st.text_of(id).trim().is_empty())
+                    .unwrap_or(false);
+            out.push(DropTarget {
+                rank,
+                filled,
+                order: out.len(),
+                panel_id: Some(id),
+                field_ix,
+            });
+        }
+    }
+
+    for (ix, (fdef, fval)) in runner.fields.iter().enumerate() {
+        if covered.contains(&ix) {
+            continue;
+        }
+        let Some(rank) = drop_kind_rank(&fdef.kind, fdef.label, is_dir) else {
+            continue;
+        };
+        out.push(DropTarget {
+            rank,
+            filled: !drop_field_is_empty(fval),
+            order: out.len(),
+            panel_id: None,
+            field_ix: Some(ix),
+        });
+    }
+
+    out
+}
+
+/// The target a release will use: the best-ranked empty input, falling back to
+/// the best-ranked input so a second drop replaces instead of stacking.
+fn drop_target(
+    runner: &ToolRunner,
+    is_dir: bool,
+    spec: Option<&panels::PanelSpec>,
+) -> Option<DropTarget> {
+    let targets = drop_targets(runner, is_dir, spec);
+    targets
+        .into_iter()
+        .min_by_key(|t| (t.rank, if t.filled { 1u8 } else { 0u8 }, t.order))
 }
 
 /// Put a derived output path back into the panel box that owns it.
@@ -6733,6 +8194,56 @@ fn sync_output_to_panel(runner: &mut ToolRunner, label: &str) {
     }
 }
 
+/// The file name alone, for a note that already says which tool it went into.
+fn file_name(p: &std::path::Path) -> String {
+    p.file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| p.display().to_string())
+}
+
+/// Shorten a long path from the left, keeping the tail.
+///
+/// The tail of a path is the identifying part - the exe name, the folder that
+/// matters - and a full `C:\Users\...\target\release\ps3_aio.exe` in an 11 px
+/// monospace label pushes a window wider than the table under it. Counted in
+/// chars, not bytes, so a non-ASCII profile name cannot be cut mid-character.
+fn elide_left(s: &str, max_chars: usize) -> String {
+    let n = s.chars().count();
+    if n <= max_chars {
+        return s.to_string();
+    }
+    // The dots and the space are part of the budget, not on top of it: a
+    // caller asking for 20 gets a 20-char string that ends in the part that
+    // identifies it.
+    let prefix = "... ";
+    if max_chars <= prefix.len() {
+        return ".".repeat(max_chars);
+    }
+    let keep = max_chars - prefix.len();
+    let tail: String = s.chars().skip(n - keep).collect();
+    // A space after the dots: a path tail keeps its own separators, and
+    // `... \release\ps3_aio.exe` does not run into the word before it.
+    format!("{}{}", prefix, tail)
+}
+
+/// Put a path in a runner's first output field - the one a tool would write to.
+///
+/// Only the `Save` fields are candidates: filling an input with the job's output
+/// path would silently point a tool at the wrong file. Returns false when the
+/// tool has no output field, so a job file asking for one says so instead of
+/// pretending.
+fn fill_output_field(runner: &mut ToolRunner, value: &str) -> bool {
+    for (fdef, fval) in runner.fields.iter_mut() {
+        if matches!(fdef.kind, FieldKind::Save(_)) {
+            if let FieldValue::Text(s) = fval {
+                *s = value.to_string();
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Put one dropped path into a runner. Returns a note for the output console
 /// when the tool did its own work with the path (the SFO editor loads on drop).
 fn drop_fill_runner(runner: &mut ToolRunner, path: &std::path::Path) -> Option<String> {
@@ -6755,17 +8266,23 @@ fn drop_fill_runner(runner: &mut ToolRunner, path: &std::path::Path) -> Option<S
         }
     }
 
-    let Some(ix) = drop_target_field(&runner.fields, is_dir) else {
+    // `panel_for` builds a fresh spec from a static table; the router needs it
+    // even on the first frame, before any panel state exists.
+    let spec = panels::panel_for(&runner.tool_name);
+    let Some(target) = drop_target(runner, is_dir, spec.as_ref()) else {
         return None;
     };
-    let label = runner.fields[ix].0.label;
-    if let FieldValue::Text(s) = &mut runner.fields[ix].1 {
-        *s = text.clone();
+
+    if let Some(ix) = target.field_ix {
+        if let FieldValue::Text(s) = &mut runner.fields[ix].1 {
+            *s = text.clone();
+        }
     }
-    // A panel-bound field is repainted from the panel's own text every frame,
-    // so the drop has to land in the panel state as well or the next frame
-    // wipes it.
-    if let Some(id) = panel_text_id_for(&runner.tool_name, label) {
+    // The panel paints from its own text every frame, so the drop has to land
+    // in the panel state too or the next frame wipes it. A box that is not
+    // bound to any field still gets the path: it is the box the reader aimed
+    // at, and leaving it empty is the drop silently not happening.
+    if let Some(id) = target.panel_id {
         if let Some(st) = runner.panel.as_mut() {
             st.set_text(id, &text);
         }
@@ -7693,5 +9210,188 @@ mod drop_tests {
                 );
             }
         }
+    }
+
+    /// The proof behind the drop zone: on every page that shows one, a released
+    /// path has to land somewhere the reader can see - the panel's browse box
+    /// when the page has one, otherwise the field the page draws. A page that
+    /// promises a drop and swallows it is the bug this covers.
+    #[test]
+    fn a_drop_lands_on_every_page_that_takes_one() {
+        // A file and a folder, because the two take different routes: a
+        // folder-only page must refuse the file and take the folder.
+        let file_p = std::path::Path::new("C:/tmp/drop_probe.bin");
+        let dir_p = std::env::temp_dir();
+        let file_want = file_p.to_string_lossy().to_string();
+        let dir_want = dir_p.to_string_lossy().to_string();
+
+        fn landed(r: &ToolRunner, want: &str) -> bool {
+            let in_field = r
+                .fields
+                .iter()
+                .any(|(_, v)| matches!(v, FieldValue::Text(s) if s == want));
+            let in_panel = r
+                .panel
+                .as_ref()
+                .map(|st| st.text.values().any(|v| v == want))
+                .unwrap_or(false);
+            in_field || in_panel
+        }
+
+        for t in all_tools() {
+            // Both of these load the file itself instead of filling a box.
+            if t.native_func == "hex_editor" || t.native_func == "sfo_editor_panel" {
+                continue;
+            }
+            if !takes_drop(&ToolRunner::new(&t)) {
+                assert!(
+                    drop_banner_text(&ToolRunner::new(&t)).is_none(),
+                    "{} has no target but promises a drop",
+                    t.name
+                );
+                continue;
+            }
+            assert!(
+                drop_banner_text(&ToolRunner::new(&t)).is_some(),
+                "{} banners",
+                t.name
+            );
+
+            let mut by_file = ToolRunner::new(&t);
+            let _ = drop_fill_runner(&mut by_file, file_p);
+            if landed(&by_file, &file_want) {
+                continue;
+            }
+            let mut by_dir = ToolRunner::new(&t);
+            let _ = drop_fill_runner(&mut by_dir, &dir_p);
+            assert!(
+                landed(&by_dir, &dir_want),
+                "{} took the drop and showed it nowhere",
+                t.name
+            );
+        }
+    }
+
+    #[test]
+    fn the_panel_box_gets_the_path_not_the_field_under_it() {
+        // Eboot Decrypter draws two browse boxes: input first, output second.
+        // The first drop fills the input box and leaves the output box alone.
+        let t = all_tools()
+            .into_iter()
+            .find(|t| t.name == "Eboot Decrypter")
+            .expect("Eboot Decrypter");
+        let mut r = ToolRunner::new(&t);
+        let p = std::path::Path::new("C:/tmp/EBOOT.BIN");
+        assert!(drop_fill_runner(&mut r, p).is_none());
+        let st = r.panel.as_ref().expect("panel");
+        assert_eq!(st.text_of("e0"), "C:/tmp/EBOOT.BIN");
+        assert_eq!(st.text_of("e1"), "", "the output box is not the input");
+    }
+
+    #[test]
+    fn a_full_panel_is_overwritten_rather_than_stacked() {
+        let t = all_tools()
+            .into_iter()
+            .find(|t| t.name == "Eboot Decrypter")
+            .expect("Eboot Decrypter");
+        let mut r = ToolRunner::new(&t);
+        let _ = drop_fill_runner(&mut r, std::path::Path::new("C:/tmp/one.bin"));
+        let _ = drop_fill_runner(&mut r, std::path::Path::new("C:/tmp/two.bin"));
+        let st = r.panel.as_ref().expect("panel");
+        assert_eq!(st.text_of("e0"), "C:/tmp/two.bin");
+    }
+
+    #[test]
+    fn only_the_liberator_needs_the_console_identity() {
+        let needs: Vec<&str> = all_tools()
+            .iter()
+            .filter(|t| identity_required(t.native_func))
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(needs, vec!["PS3 Liberator"], "one tool runs as the console");
+        assert!(!identity_required("pkg_build"));
+        assert!(!identity_required("eboot_decrypt"));
+        assert!(!identity_required("iso_build"));
+    }
+
+    #[test]
+    fn the_liberator_refuses_to_run_without_console_keys() {
+        let t = all_tools()
+            .into_iter()
+            .find(|t| identity_required(t.native_func))
+            .expect("a tool that needs the identity");
+        let r = ToolRunner::new(&t);
+        assert!(r.identity.is_none());
+        r.run();
+        // The refusal is written before any thread is spawned, so this reads the
+        // same output a reader sees when they skip the prompt and then hit Run.
+        let out = r.output.lock().unwrap().clone();
+        assert!(out.contains("Blocked"), "{out}");
+        assert!(out.contains("Console keys"), "{out}");
+        assert!(!*r.running.lock().unwrap(), "nothing is left spinning");
+    }
+
+    #[test]
+    fn elide_left_keeps_the_tail_and_the_length() {
+        assert_eq!(elide_left("short", 10), "short");
+        assert_eq!(elide_left("", 10), "");
+        // Exactly at the limit is not truncated - a boundary that only trims
+        // one over would leave a 62-char path showing 62 chars of ellipsis.
+        assert_eq!(elide_left("abcde", 5), "abcde");
+        let long = r"C:\Users\someone\AppData\Local\Temp\build\ps3_aio.exe";
+        let cut = elide_left(&long, 20);
+        assert_eq!(cut.chars().count(), 20);
+        assert!(cut.starts_with("..."));
+        assert!(cut.ends_with("ps3_aio.exe"));
+    }
+
+    #[test]
+    fn elide_left_counts_characters_not_bytes() {
+        // A profile name with an accent must not be cut mid-codepoint. The
+        // budget has to be wide enough to hold the file name, or the assertion
+        // is testing the arithmetic rather than the encoding.
+        let p = "C:\\Users\\José\\ps3_aio.exe";
+        let cut = elide_left(p, 20);
+        assert_eq!(cut.chars().count(), 20);
+        assert!(cut.ends_with("ps3_aio.exe"), "{cut}");
+    }
+
+    #[test]
+    fn a_job_file_reaches_a_real_tool() {
+        // The point of the job file is naming a tool by the same string the
+        // sidebar shows, so that has to resolve in this build's table.
+        let job = assoc::Job::parse("tool=SFO Editor\nin=C:\\a.sfo\nout=C:\\b.sfo\nrun=1\n")
+            .expect("a well-formed job");
+        assert!(
+            all_tools().iter().any(|t| t.name == job.tool),
+            "job names '{}', which no tool is called",
+            job.tool
+        );
+        assert!(job.run);
+    }
+
+    #[test]
+    fn every_associated_tool_exists_in_this_build() {
+        // A .pkg mapped to a tool this build has dropped would open the exe and
+        // then say nothing. The table is the contract with Explorer. The job
+        // extension is the one exception: it carries its own tool name inside
+        // the file, so it has no fixed tool to resolve here.
+        for k in assoc::KINDS.iter().filter(|k| !k.ours) {
+            assert!(
+                all_tools().iter().any(|t| t.name == k.tool),
+                ".{} maps to '{}', which is not a tool in this build",
+                k.ext,
+                k.tool
+            );
+        }
+    }
+
+    #[test]
+    fn the_job_extension_is_ours_and_has_no_tool() {
+        // .ps3aio is routed by its own parser, so the table must not also claim
+        // it maps to a tool - that would make open_path pick the wrong branch.
+        let k = assoc::kind_for_ext(assoc::OURS).expect(".ps3aio is registered");
+        assert!(k.ours);
+        assert_eq!(assoc::tool_for_path(std::path::Path::new("x.ps3aio")), None);
     }
 }

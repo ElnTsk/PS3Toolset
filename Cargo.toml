@@ -1,6 +1,6 @@
 [package]
 name = "ps3_aio"
-version = "1.0.1-beta"
+version = "1.0.2-beta"
 edition = "2021"
 
 [dependencies]
@@ -22,5 +22,9 @@ windows-sys = { version = "0.59", features = ["Win32_Networking_WinHttp"] }
 [profile.release]
 opt-level = 3
 lto = true
-strip = true
+# `debuginfo`, not `true`. A full strip on this target removes the unwind and
+# TLS directories as well as the symbols, and the result faults at startup
+# (0xC0000005) before main runs. Keeping the debug sections off while leaving
+# those directories alone is the size win without the crash.
+strip = "debuginfo"
 codegen-units = 1

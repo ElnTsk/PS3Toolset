@@ -13,6 +13,12 @@ update_token.txt
 Thumbs.db
 desktop.ini
 
+# Session notes. Written for the next session at the bench, not for the repo:
+# they name the build box, the LAN address and the deploy keys. The source repo
+# is public, so they stay local.
+HANDOFF.md
+HOW_TO_UPLOAD_UPDATE.md
+
 # Release binaries. Committed only when the deploy-key transport is used and a
 # GitHub Release cannot be created - the tag is the durable copy either way.
 # Left tracked on purpose when present.

@@ -822,6 +822,36 @@ fn draw_item_w(ui: &mut egui::Ui, item: &Item, st: &mut PanelState, w_hint: Opti
 /// `ToolRunner::run` splits fields: text args in order, then bool args.
 /// Text and bool queues are separate so a checkbox placed mid-form cannot
 /// shift the argument positions of the text fields behind it.
+/// Every browse-box (`Item::Path`) in a panel, in the order it is drawn, as
+/// `(id, caption, save, default)`. Drag and drop walks this list so a dropped
+/// path can land in a box that no `FieldDef` names - the panel is what the
+/// reader sees, so the panel is what decides which box is the empty one.
+pub fn path_items(spec: &PanelSpec) -> Vec<(&'static str, &'static str, bool, &'static str)> {
+    let mut out: Vec<(&'static str, &'static str, bool, &'static str)> = Vec::new();
+    fn walk(items: &[Item], out: &mut Vec<(&'static str, &'static str, bool, &'static str)>) {
+        for it in items {
+            match it {
+                Item::Row(v) | Item::Col(v) => walk(v, out),
+                Item::Group { items, .. } => walk(items, out),
+                Item::Split { left, right } => {
+                    walk(left, out);
+                    walk(right, out);
+                }
+                Item::Path { label, id, save, def } => out.push((id, label, *save, def)),
+                _ => {}
+            }
+        }
+    }
+    walk(&spec.items, &mut out);
+    out
+}
+
+/// True when a caption asks for a folder. The picker and the drop router must
+/// agree on this, or a folder is offered a box that only takes a file.
+pub fn label_wants_folder(label: &str) -> bool {
+    wants_folder(label)
+}
+
 /// Every text-carrying control in a panel, in the order `collect_values`
 /// pushes them, paired with the label the original form drew. Kept for the
 /// `panel_binding_report -v` pass that authors `panel_bindings`.

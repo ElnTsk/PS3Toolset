@@ -2489,7 +2489,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "ps3_aio"
-version = "73.0.0"
+version = "1.0.2-beta"
 dependencies = [
  "aes",
  "eframe",
@@ -2498,6 +2498,7 @@ dependencies = [
  "md-5",
  "rfd",
  "sha1",
+ "sha2",
  "walkdir",
  "windows-sys 0.59.0",
  "zip",
@@ -2817,6 +2818,17 @@ name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
+]
+
+[[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 dependencies = [
  "cfg-if",
  "cpufeatures",

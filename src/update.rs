@@ -33,6 +33,16 @@ use std::sync::{Arc, Mutex};
 /// The version compiled into this binary. `Cargo.toml` is the single source.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// True when the image was compiled with `PS3AIO_TEST_BUILD` set.
+///
+/// A test image is byte-identical to the release except for this flag, and the
+/// flag only changes three things: the title bar, the build line in the footer,
+/// and the update gate (off, so a test build never offers to replace itself with
+/// a release). It exists so a build that is meant to be thrown away says so on
+/// screen - a test exe that looks exactly like the released one is a test exe
+/// that ends up published.
+pub const TEST_BUILD: bool = option_env!("PS3AIO_TEST_BUILD").is_some();
+
 /// `48.0.0` -> `48`. The sidebar shows the major only.
 ///
 /// Derived rather than written into the label by hand: a hardcoded `Toolset v48`

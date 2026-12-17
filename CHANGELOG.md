@@ -4,6 +4,28 @@ Versions follow `MAJOR.MINOR.PATCH`, with `-beta` on a build that has not been
 through a release cycle yet. `version.txt` is the shipped truth; the feed the
 toolset reads names the same string.
 
+## v1.0.2-beta
+
+File types register, scan and repair. A double-click opens the right tool.
+
+- Install extensions points all fifteen PS3 file types at this toolset - PKG,
+  SELF, SPRX, ELF, SFO, PUP, ISO, PSARC, EDAT, SDAT, RAP, RIF, PFD, save patch
+  scripts and the toolset's own job files.
+- Scan folder checks all fifteen against where the exe sits now and repoints the
+  ones still naming an old path. Nothing stale means nothing written, so it is
+  safe to click whenever. Move or copy the exe and the same button reads Fix
+  paths.
+- Remove restores whatever handler each type had before the toolset took it, and
+  deletes every key it wrote.
+- Per-user only: no admin prompt, no machine-wide keys.
+- The old Default apps button is gone. It only opened a Windows settings page and
+  did nothing the buttons above do not do directly.
+- Double-click a PKG and the PKG Viewer opens on its own, filling the window - no
+  sidebar, no category tree, no update gate. The slim bar along the top says
+  `PS3 All-in-One` and holds one button back to the full toolset.
+- A scan never takes a default handler. Only Install extensions does that, and
+  only when you press it.
+
 ## v1.0.1-beta
 
 Drag and drop, and the Eboot Decrypter writes an ELF.
