@@ -22,4 +22,4 @@
 # that reason.
 
 version=1.0.2-beta
-notes=UI cleanup: one-line header, aligned labels, quiet browse buttons, real output console.
+notes=Drop zone now holds a real gap from the output box on every tool.

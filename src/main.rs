@@ -2644,6 +2644,7 @@ const CHANGELOG: &[Release] = &[
                     "The slim bar along the top says PS3 All-in-One and holds one button back to the full toolset.",
                     "The Back button that did nothing in that window is gone.",
                     "The drag-and-drop target now sits in the empty space under a tool's controls instead of a banner across the top, so a page is not pushed down to say something you read once.",
+                    "It holds a gap from whatever is above it, so it never sits flush against the output box.",
                 ],
             ),
             (
@@ -8072,15 +8073,21 @@ fn drop_zone(ui: &mut egui::Ui, runner: &ToolRunner) {
 
     let outer_width = ui.available_width().max(240.0);
     let leftover = ui.available_height();
-    if !(leftover >= MIN_H) {
+    // The gap above the panel is real height, not padding drawn on top of the
+    // next widget: a page whose last control is the output console ends in a
+    // filled box, and a filled box with 2 px under it reads as one surface with
+    // a seam. Budget the gap first, then decide whether a panel still fits.
+    const GAP: f32 = 22.0;
+    const BELOW: f32 = 12.0;
+    if !(leftover >= MIN_H + GAP + BELOW) {
         return;
     }
     // Inset from the page edges rather than full-bleed, and capped: this is a
     // hint that the page takes a drop, not a workspace. It used to grow to
     // 340 px and became the largest thing on a two-field page.
-    ui.add_space(10.0);
+    ui.add_space(GAP);
     let width = (outer_width - 24.0).clamp(240.0, 720.0);
-    let height = (leftover - 20.0).clamp(MIN_H, MAX_H);
+    let height = (leftover - GAP - BELOW).clamp(MIN_H, MAX_H);
 
     let (outer, _) =
         ui.allocate_exact_size(egui::vec2(outer_width, height), egui::Sense::hover());
