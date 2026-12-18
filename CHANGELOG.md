@@ -28,6 +28,17 @@ File types register, scan and repair. A double-click opens the right tool.
   something you only read once.
 - A scan never takes a default handler. Only Install extensions does that, and
   only when you press it.
+- Every tool opens with its own name in the header, so a page with no hand-built
+  panel no longer opens as a bare form with nothing on top of it.
+- Labels sit in one column and every input starts at the same place, so a form
+  reads as a table instead of a ragged staircase.
+- The browse buttons are quiet now. One filled button per page, and it is the
+  one that does the work. Clear output sits at the far right and only appears
+  when there is something to clear.
+- The output box says No output yet while it is empty, and a list says Nothing
+  loaded yet, so a blank area is never ambiguous.
+- The header is one line - PS3, the tool name, and what the tool does - instead
+  of a title block three rows tall.
 
 ## v1.0.1-beta
 

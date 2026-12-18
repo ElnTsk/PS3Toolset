@@ -661,7 +661,21 @@ fn draw_item_w(ui: &mut egui::Ui, item: &Item, st: &mut PanelState, w_hint: Opti
                     [w, 22.0],
                     egui::TextEdit::singleline(v).text_color(egui::Color32::WHITE),
                 );
-                if ui.add_sized([28.0, 22.0], egui::Button::new("...")).clicked() {
+                if ui
+                    .add_sized(
+                        [30.0, 22.0],
+                        egui::Button::new(
+                            egui::RichText::new("...")
+                                .color(egui::Color32::from_rgb(100, 116, 139))
+                                .size(12.0),
+                        )
+                        .fill(egui::Color32::from_rgb(20, 29, 44))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 51, 71)))
+                        .corner_radius(4),
+                    )
+                    .on_hover_text("Choose a file or folder")
+                    .clicked()
+                {
                     // The caption is the only thing this control knows about
                     // what it wants, so it decides the picker: a folder caption
                     // gets a folder picker, everything else gets a file picker
@@ -733,8 +747,9 @@ fn draw_item_w(ui: &mut egui::Ui, item: &Item, st: &mut PanelState, w_hint: Opti
         Item::List { id, height, rows } => {
             egui::Frame::NONE
                 .fill(egui::Color32::from_rgb(15, 23, 42))
-                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(71, 85, 105)))
-                .inner_margin(egui::Margin::same(6))
+                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 51, 71)))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
                     ui.set_min_height((*height).min(300.0));
                     let w = ui.available_width().max(120.0);
@@ -750,6 +765,16 @@ fn draw_item_w(ui: &mut egui::Ui, item: &Item, st: &mut PanelState, w_hint: Opti
                                         .color(egui::Color32::from_rgb(203, 213, 225))
                                         .size(11.0)
                                         .monospace(),
+                                );
+                            } else if rows.is_empty() {
+                                // An empty framed box is indistinguishable from
+                                // a box that failed to load. One muted line says
+                                // which it is.
+                                ui.label(
+                                    egui::RichText::new("Nothing loaded yet.")
+                                        .color(egui::Color32::from_rgb(71, 85, 105))
+                                        .size(11.0)
+                                        .italics(),
                                 );
                             } else {
                                 for r in *rows {
@@ -785,7 +810,33 @@ fn draw_item_w(ui: &mut egui::Ui, item: &Item, st: &mut PanelState, w_hint: Opti
             });
         }
         Item::Button(t) => {
-            if ui.add_sized([110.0, 26.0], egui::Button::new(*t)).clicked() {
+            // An action button - the original's `Split >`, `Read Info >` - is
+            // the one control on the page that does the work, so it is drawn in
+            // the app's live colour. Everything else (`Close`, `About`) is a
+            // secondary and stays quiet: two identical grey buttons made the
+            // reader pick which one was the point.
+            let primary = t.ends_with('>');
+            let b = if primary {
+                egui::Button::new(
+                    egui::RichText::new(*t)
+                        .color(egui::Color32::from_rgb(8, 13, 24))
+                        .size(12.5)
+                        .strong(),
+                )
+                .fill(egui::Color32::from_rgb(34, 211, 238))
+                .stroke(egui::Stroke::NONE)
+                .corner_radius(5)
+            } else {
+                egui::Button::new(
+                    egui::RichText::new(*t)
+                        .color(egui::Color32::from_rgb(148, 163, 184))
+                        .size(12.5),
+                )
+                .fill(egui::Color32::from_rgb(22, 32, 48))
+                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(45, 60, 82)))
+                .corner_radius(5)
+            };
+            if ui.add_sized([primary.then_some(116.0).unwrap_or(96.0), 27.0], b).clicked() {
                 st.pressed = Some(t);
             }
         }
@@ -950,34 +1001,36 @@ pub fn panel_has_action(spec: &PanelSpec) -> bool {
 }
 
 pub fn show_panel(ui: &mut egui::Ui, spec: &PanelSpec, st: &mut PanelState) {
-    // Banner: the PS3 wordmark plus the tool name, like the originals.
+    // Banner: the PS3 wordmark plus the tool name, like the originals - but
+    // sized as a page header rather than a poster. It used to be 26 px over
+    // 20 px over a subtitle over a rule, which cost about 90 px of a 640 px
+    // page to say the name the sidebar had just said.
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         ui.label(
             egui::RichText::new("PS3")
-                .color(egui::Color32::from_rgb(241, 245, 249))
-                .size(26.0)
+                .color(egui::Color32::from_rgb(34, 211, 238))
+                .size(17.0)
                 .strong(),
         );
         ui.label(
             egui::RichText::new(spec.title)
-                .color(egui::Color32::from_rgb(148, 163, 184))
-                .size(20.0),
+                .color(egui::Color32::from_rgb(226, 232, 240))
+                .size(17.0),
         );
+        if !spec.subtitle.is_empty() {
+            ui.label(
+                egui::RichText::new(spec.subtitle)
+                    .color(egui::Color32::from_rgb(85, 100, 122))
+                    .size(11.0),
+            );
+        }
     });
-    if !spec.subtitle.is_empty() {
-        ui.label(
-            egui::RichText::new(spec.subtitle)
-                .color(egui::Color32::from_rgb(100, 116, 139))
-                .size(11.0),
-        );
-    }
-    ui.add_space(10.0);
-    ui.separator();
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 
-    // Leave room for the Run row and the output box: a panel built from a
+    // Leave room for the Run row and the output console: a panel built from a
     // 700 px-tall VB form must not push them off the bottom of the window.
-    let panel_h = (ui.available_height() - 104.0).max(200.0);
+    let panel_h = (ui.available_height() - 96.0).max(200.0);
     let col = max_caption_w(&spec.items, ui.available_width());
     CAP_COL.with(|c| c.set(col));
     egui::ScrollArea::vertical().max_height(panel_h).show(ui, |ui| {

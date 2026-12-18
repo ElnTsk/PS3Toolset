@@ -336,6 +336,10 @@ enum FieldKind {
 
 struct ToolRunner {
     tool_name: String,
+    /// One line about what the tool does, shown in the page banner. Carried on
+    /// the runner so a tool with no transcribed panel still opens with the same
+    /// header as one that has.
+    tool_desc: String,
     fields: Vec<(FieldDef, FieldValue)>,
     output: Arc<Mutex<String>>,
     running: Arc<Mutex<bool>>,
@@ -373,6 +377,7 @@ impl ToolRunner {
         }).collect();
         Self {
             tool_name: tool.name.to_string(),
+            tool_desc: tool.desc.to_string(),
             fields,
             output: Arc::new(Mutex::new(String::new())),
             running: Arc::new(Mutex::new(false)),
@@ -2639,6 +2644,17 @@ const CHANGELOG: &[Release] = &[
                     "The slim bar along the top says PS3 All-in-One and holds one button back to the full toolset.",
                     "The Back button that did nothing in that window is gone.",
                     "The drag-and-drop target now sits in the empty space under a tool's controls instead of a banner across the top, so a page is not pushed down to say something you read once.",
+                ],
+            ),
+            (
+                "How a page looks",
+                &[
+                    "Every tool opens with its own name in the header, so a page with no hand-built panel no longer opens as a bare form with nothing on top of it.",
+                    "Labels sit in one column and every input starts at the same place, so a form reads as a table instead of a ragged staircase.",
+                    "The browse buttons are quiet now. One filled button per page, and it is the one that does the work.",
+                    "Clear output sits at the far right of the button row and only appears when there is something to clear.",
+                    "The output box says No output yet while it is empty, and a list says Nothing loaded yet, so a blank area is never ambiguous.",
+                    "The header is one line - PS3, the tool name, and what the tool does - instead of a title block three rows tall.",
                 ],
             ),
         ],
@@ -4957,9 +4973,41 @@ fn with_filters(
 
 /// One tool input, drawn as a labelled row with the browse / combo affordance
 /// its `FieldKind` calls for.
+/// The label column, in points. Wide enough for "Output folder:" without
+/// pushing the entry boxes off a narrow window, fixed so every row on a page
+/// lines its entry up with the one above it. Before this each label set its own
+/// width, so a form read as a staircase.
+const FIELD_LABEL_W: f32 = 148.0;
+
+/// One input row: label in a fixed column, entry filling the rest, secondary
+/// pickers trailing it. The picker buttons are drawn bare (no frame) so they
+/// read as part of the entry rather than competing with Run.
 fn show_field_row(ui: &mut egui::Ui, fdef: &FieldDef, fval: &mut FieldValue) {
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(format!("{}:", fdef.label)).color(egui::Color32::from_rgb(148, 163, 184)).size(13.0));
+        ui.spacing_mut().item_spacing.x = 6.0;
+        // Right-aligned inside its column, the way the transcribed panels draw
+        // their captions: the entry boxes line up and the labels line up on the
+        // colon, so the form reads as a table instead of a ragged staircase.
+        ui.allocate_ui_with_layout(
+            egui::vec2(FIELD_LABEL_W, 22.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(fdef.label)
+                            .color(egui::Color32::from_rgb(148, 163, 184))
+                            .size(12.0),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(fdef.label);
+            },
+        );
+        // `rest` is measured after the label consumes its column, so the entry
+        // box ends where the page ends instead of at an arbitrary 400 px.
+        let rest = (ui.available_width() - 8.0).max(120.0);
+
+
         match fval {
             FieldValue::Text(s) => {
                 // A combo is a selector, not an entry box: the value lives in
@@ -4971,23 +5019,33 @@ fn show_field_row(ui: &mut egui::Ui, fdef: &FieldDef, fval: &mut FieldValue) {
                         }
                     }
                     egui::ComboBox::from_id_salt(fdef.label)
-                        .width(220.0)
+                        .width(rest.min(260.0))
                         .selected_text(s.as_str())
                         .show_ui(ui, |ui| {
                             for opt in *opts {
                                 ui.selectable_value(s, opt.to_string(), *opt);
                             }
                         });
-                    ui.add_space(4.0);
                     return;
                 }
+
+                let folder_too = fdef.label.to_ascii_lowercase().contains("folder");
+                let pickers: f32 = match &fdef.kind {
+                    FieldKind::File(_) | FieldKind::Save(_) => {
+                        if folder_too { 118.0 } else { 62.0 }
+                    }
+                    FieldKind::Dir => 62.0,
+                    _ => 0.0,
+                };
+
                 let te = egui::TextEdit::singleline(s)
-                    .desired_width(400.0)
+                    .desired_width((rest - pickers).max(80.0))
                     .text_color(egui::Color32::WHITE);
                 ui.add(te);
+
                 match &fdef.kind {
                     FieldKind::File(spec) => {
-                        if ui.button("Browse").clicked() {
+                        if ghost_button(ui, "Browse").clicked() {
                             let dlg = with_filters(rfd::FileDialog::new(), spec);
                             if let Some(path) = dlg.pick_file() {
                                 *s = path.to_string_lossy().to_string();
@@ -4996,16 +5054,14 @@ fn show_field_row(ui: &mut egui::Ui, fdef: &FieldDef, fval: &mut FieldValue) {
                         // A few File fields also take a folder - "RAP file (or a
                         // folder of them)". The dispatcher handles both, so the
                         // label decides whether the folder picker is offered.
-                        if fdef.label.to_ascii_lowercase().contains("folder")
-                            && ui.button("Folder").clicked()
-                        {
+                        if folder_too && ghost_button(ui, "Folder").clicked() {
                             if let Some(path) = rfd::FileDialog::new().pick_folder() {
                                 *s = path.to_string_lossy().to_string();
                             }
                         }
                     }
                     FieldKind::Save(spec) => {
-                        if ui.button("Browse").clicked() {
+                        if ghost_button(ui, "Save to...").clicked() {
                             let dlg = with_filters(rfd::FileDialog::new(), spec);
                             if let Some(path) = dlg.save_file() {
                                 // The dialog takes its default extension from the
@@ -5025,7 +5081,7 @@ fn show_field_row(ui: &mut egui::Ui, fdef: &FieldDef, fval: &mut FieldValue) {
                         }
                     }
                     FieldKind::Dir => {
-                        if ui.button("Browse").clicked() {
+                        if ghost_button(ui, "Browse").clicked() {
                             if let Some(path) = rfd::FileDialog::new().pick_folder() {
                                 *s = path.to_string_lossy().to_string();
                             }
@@ -5039,7 +5095,21 @@ fn show_field_row(ui: &mut egui::Ui, fdef: &FieldDef, fval: &mut FieldValue) {
             }
         }
     });
-    ui.add_space(4.0);
+    ui.add_space(3.0);
+}
+
+/// A button with no fill and no outline, dim by default and brightening under
+/// the pointer. Used for the pickers that trail an entry box: "Browse" belongs
+/// to the field, and a framed button next to a framed entry read as two things
+/// of equal weight.
+fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let dim = egui::Color32::from_rgb(100, 116, 139);
+    ui.add(
+        egui::Button::new(egui::RichText::new(text).color(dim).size(12.0))
+            .fill(egui::Color32::TRANSPARENT)
+            .stroke(egui::Stroke::NONE)
+            .min_size(egui::vec2(0.0, 22.0)),
+    )
 }
 
 fn show_fields(ui: &mut egui::Ui, fields: &mut Vec<(FieldDef, FieldValue)>) {
@@ -7605,22 +7675,33 @@ fn show_runner_mode(
     focused: bool,
 ) -> bool {
     let mut close = false;
+    // Navigation, not a title. The page draws its own name below in the banner;
+    // spelling it twice at heading size made every tool open with two headings
+    // and a rule between them. This row is the way out and where you are - one
+    // line, dim, small.
     ui.horizontal(|ui| {
         if !focused
             && ui
                 .add(
                     egui::Button::new(
-                        egui::RichText::new("<< Back").color(egui::Color32::from_rgb(148, 163, 184)),
+                        egui::RichText::new("<< Back")
+                            .color(egui::Color32::from_rgb(100, 116, 139))
+                            .size(12.0),
                     )
-                    .fill(egui::Color32::TRANSPARENT),
+                    .fill(egui::Color32::TRANSPARENT)
+                    .stroke(egui::Stroke::NONE),
                 )
                 .clicked()
         {
             close = true;
         }
-        ui.heading(egui::RichText::new(&runner.tool_name).color(egui::Color32::WHITE).size(18.0));
+        ui.label(
+            egui::RichText::new(&runner.tool_name)
+                .color(egui::Color32::from_rgb(71, 85, 105))
+                .size(12.0),
+        );
     });
-    ui.add_space(12.0);
+    ui.add_space(6.0);
 
     // Every page that can take a dropped file says so, on the page. The drop
     // handler works without this zone, but a feature nobody can see is a
@@ -7719,10 +7800,42 @@ fn show_runner_mode(
             }
         }
     } else {
+        // No transcribed panel: this page is built from the field list alone.
+        // It still gets a header, because a page that opens with a bare form
+        // and no name reads as a fragment rather than a tool.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(
+                egui::RichText::new("PS3")
+                    .color(egui::Color32::from_rgb(34, 211, 238))
+                    .size(17.0)
+                    .strong(),
+            );
+            ui.label(
+                egui::RichText::new(&runner.tool_name)
+                    .color(egui::Color32::from_rgb(226, 232, 240))
+                    .size(17.0),
+            );
+            if !runner.tool_desc.is_empty() {
+                ui.label(
+                    egui::RichText::new(&runner.tool_desc)
+                        .color(egui::Color32::from_rgb(85, 100, 122))
+                        .size(11.0),
+                );
+            }
+        });
+        ui.add_space(8.0);
         show_fields(ui, &mut runner.fields);
     }
 
-    ui.add_space(8.0);
+    ui.add_space(10.0);
+
+    // One row for the page's actions. Run sits on the left where the eye goes
+    // first; Clear is pushed to the far right, because it is the one control
+    // here that throws work away and it should not be next to the one that
+    // starts it. The old third label ("this panel runs from its own buttons")
+    // is gone: the page already shows which button runs it, and a sentence
+    // explaining the layout was louder than the layout.
     ui.horizontal(|ui| {
         // Run is drawn only when there is nothing on the form to press. A panel
         // that ships its own action button (`Extract >`, `Save`, `Connect >`)
@@ -7756,46 +7869,30 @@ fn show_runner_mode(
             ui.label(egui::RichText::new(format!("{}%", pct)).color(egui::Color32::from_rgb(34, 211, 238)));
         }
 
-        if ui.button(egui::RichText::new("Clear").color(egui::Color32::from_rgb(148, 163, 184))).clicked() {
-            *runner.output.lock().unwrap() = String::new();
-        }
-        if !show_run {
-            ui.label(
-                egui::RichText::new("this panel runs from its own buttons")
-                    .color(egui::Color32::from_rgb(100, 116, 139))
-                    .size(11.0),
-            );
-        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // No Clear when there is nothing to clear: a button that only ever
+            // reports "already empty" is furniture.
+            if !runner.output.lock().unwrap().is_empty()
+                && ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Clear output")
+                                .color(egui::Color32::from_rgb(100, 116, 139))
+                                .size(12.0),
+                        )
+                        .fill(egui::Color32::TRANSPARENT)
+                        .stroke(egui::Stroke::NONE)
+                        .min_size(egui::vec2(0.0, 24.0)),
+                    )
+                    .clicked()
+            {
+                *runner.output.lock().unwrap() = String::new();
+            }
+        });
     });
 
     ui.add_space(8.0);
-    // The console sits darker than the panel it lives on: a run of output is
-    // reference text, not a headline, so it is a shade of the bench palette
-    // rather than near-white on near-black.
-    ui.label(
-        egui::RichText::new("Output:")
-            .color(egui::Color32::from_rgb(100, 116, 139))
-            .size(12.0),
-    );
-    let output = runner.output.lock().unwrap().clone();
-    egui::Frame::NONE
-        .fill(egui::Color32::from_rgb(8, 13, 24))
-        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(30, 41, 59)))
-        .corner_radius(egui::CornerRadius::same(4))
-        .inner_margin(egui::Margin::same(6))
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .max_height(350.0)
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut output.as_str())
-                            .desired_width(f32::INFINITY)
-                            .font(egui::TextStyle::Monospace)
-                            .text_color(egui::Color32::from_rgb(124, 142, 166)),
-                    );
-                });
-        });
+    output_console(ui, runner);
 
     // The drop zone sits in the dead space under the page's own controls, not
     // as a strip across the top. A strip at the top pushed everything down to
@@ -7806,6 +7903,53 @@ fn show_runner_mode(
     drop_zone(ui, runner);
 
     close
+}
+
+/// The output console.
+///
+/// Two shapes, because "no output yet" and "here is a run" are different
+/// screens. An empty console is a single muted line, not a black well the height
+/// of three buttons - a pane that says nothing should not take the room of a
+/// pane that says something. Once there is text it becomes a real console: dark
+/// inset, monospace, scrolling, selectable, capped at 200 px so a long run never
+/// pushes the page's own controls out of the window.
+fn output_console(ui: &mut egui::Ui, runner: &ToolRunner) {
+    let text = runner.output.lock().unwrap().clone();
+    if text.trim().is_empty() {
+        ui.label(
+            egui::RichText::new("No output yet.")
+                .color(egui::Color32::from_rgb(71, 85, 105))
+                .size(11.5)
+                .italics(),
+        );
+        return;
+    }
+
+    egui::Frame::NONE
+        .fill(egui::Color32::from_rgb(7, 12, 21))
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(26, 37, 54)))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .id_salt("tool_output_console")
+                .max_height(200.0)
+                .auto_shrink([false, true])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&text)
+                                .monospace()
+                                .size(11.5)
+                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                });
+        });
 }
 
 // ── Drag and drop ───────────────────────────────────────────────────
@@ -7923,19 +8067,23 @@ fn drop_zone(ui: &mut egui::Ui, runner: &ToolRunner) {
 
     // Below this there is no room for a panel, only a sliver. Say nothing: the
     // inputs are right there, and a squeezed box reads as a broken widget.
-    const MIN_H: f32 = 120.0;
-    const MAX_H: f32 = 340.0;
+    const MIN_H: f32 = 96.0;
+    const MAX_H: f32 = 150.0;
 
     let outer_width = ui.available_width().max(240.0);
     let leftover = ui.available_height();
     if !(leftover >= MIN_H) {
         return;
     }
+    // Inset from the page edges rather than full-bleed, and capped: this is a
+    // hint that the page takes a drop, not a workspace. It used to grow to
+    // 340 px and became the largest thing on a two-field page.
+    ui.add_space(10.0);
     let width = (outer_width - 24.0).clamp(240.0, 720.0);
-    let height = (leftover - 8.0).clamp(MIN_H, MAX_H);
+    let height = (leftover - 20.0).clamp(MIN_H, MAX_H);
 
     let (outer, _) =
-        ui.allocate_exact_size(egui::vec2(outer_width, height + 8.0), egui::Sense::hover());
+        ui.allocate_exact_size(egui::vec2(outer_width, height), egui::Sense::hover());
     // Anchored to the top of the leftover space and centred across it, not
     // centred in it: inside a scroll area `leftover` is unbounded, and a box
     // centred in an infinite rect lands off screen.
@@ -7947,40 +8095,40 @@ fn drop_zone(ui: &mut egui::Ui, runner: &ToolRunner) {
     let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
     let (fill, edge, weight) = if hovering {
         (
-            egui::Color32::from_rgb(12, 48, 62),
+            egui::Color32::from_rgb(12, 40, 52),
             egui::Color32::from_rgb(34, 211, 238),
-            2.0,
+            1.5,
         )
     } else {
         (
-            egui::Color32::from_rgb(9, 18, 28),
-            egui::Color32::from_rgba_unmultiplied(34, 211, 238, 150),
-            1.5,
+            egui::Color32::from_rgb(10, 17, 27),
+            egui::Color32::from_rgba_unmultiplied(34, 211, 238, 70),
+            1.0,
         )
     };
 
     let painter = ui.painter();
-    painter.rect_filled(rect, 10.0, fill);
+    painter.rect_filled(rect, 8.0, fill);
     painter.rect_stroke(
         rect,
-        10.0,
+        8.0,
         egui::Stroke::new(weight, edge),
         egui::StrokeKind::Inside,
     );
     painter.text(
-        rect.center() - egui::vec2(0.0, 14.0),
+        rect.center() - egui::vec2(0.0, 9.0),
         egui::Align2::CENTER_CENTER,
         line,
-        egui::FontId::proportional(20.0),
-        egui::Color32::from_rgb(226, 232, 240),
+        egui::FontId::proportional(15.0),
+        egui::Color32::from_rgb(203, 213, 225),
     );
     if !sub.is_empty() {
         painter.text(
-            rect.center() + egui::vec2(0.0, 14.0),
+            rect.center() + egui::vec2(0.0, 10.0),
             egui::Align2::CENTER_CENTER,
             sub,
-            egui::FontId::proportional(12.5),
-            egui::Color32::from_rgb(100, 116, 139),
+            egui::FontId::proportional(11.0),
+            egui::Color32::from_rgb(85, 100, 122),
         );
     }
 }
