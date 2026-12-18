@@ -2645,6 +2645,7 @@ const CHANGELOG: &[Release] = &[
                     "The Back button that did nothing in that window is gone.",
                     "The drag-and-drop target now sits in the empty space under a tool's controls instead of a banner across the top, so a page is not pushed down to say something you read once.",
                     "It holds a gap from whatever is above it, so it never sits flush against the output box.",
+                    "It sits dead centre in the space that is left, so a page with two fields no longer leaves it pinned to the top with half the window empty underneath.",
                 ],
             ),
             (
@@ -8086,16 +8087,25 @@ fn drop_zone(ui: &mut egui::Ui, runner: &ToolRunner) {
     // hint that the page takes a drop, not a workspace. It used to grow to
     // 340 px and became the largest thing on a two-field page.
     ui.add_space(GAP);
-    let width = (outer_width - 24.0).clamp(240.0, 720.0);
+    // Measured against the page rect, not `available_width()`: a page that
+    // indents its fields (or has a scrollbar) reports a narrower available
+    // width, and centring on that pushed the panel off the column by up to
+    // 17 px. The panel is centred on the page, so measure the page.
+    let page = ui.max_rect();
+    let width = (page.width() - 24.0).clamp(240.0, 720.0);
     let height = (leftover - GAP - BELOW).clamp(MIN_H, MAX_H);
 
+    // Sit the panel in the middle of what is left, not on the first line of it.
+    // Two fields and a console leave 400-500 px of dead space on most pages;
+    // a panel pinned to the top of that reads as an unfinished layout, and the
+    // one thing the page is inviting a drop into ends up nearest the controls
+    // and furthest from the eye. `slot` is the leftover minus the gap above and
+    // the floor stop below, so centring inside it can never close the gap.
+    let slot = (leftover - GAP - BELOW).min(1400.0);
     let (outer, _) =
-        ui.allocate_exact_size(egui::vec2(outer_width, height), egui::Sense::hover());
-    // Anchored to the top of the leftover space and centred across it, not
-    // centred in it: inside a scroll area `leftover` is unbounded, and a box
-    // centred in an infinite rect lands off screen.
-    let rect = egui::Rect::from_min_size(
-        egui::pos2(outer.center().x - width / 2.0, outer.top()),
+        ui.allocate_exact_size(egui::vec2(outer_width, slot), egui::Sense::hover());
+    let rect = egui::Rect::from_center_size(
+        egui::pos2(page.center().x, outer.center().y),
         egui::vec2(width, height),
     );
 

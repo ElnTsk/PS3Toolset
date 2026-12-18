@@ -22,4 +22,4 @@
 # that reason.
 
 version=1.0.2-beta
-notes=Drop zone now holds a real gap from the output box on every tool.
+notes=Drop panel is centred in the space left on every tool page.

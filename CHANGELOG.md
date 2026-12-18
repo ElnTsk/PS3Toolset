@@ -26,7 +26,9 @@ File types register, scan and repair. A double-click opens the right tool.
 - The drag-and-drop target sits in the empty space under a tool's controls
   instead of a banner across the top, so a page is no longer pushed down to say
   something you only read once. It holds a gap from whatever is above it, so it
-  never sits flush against the output box.
+  never sits flush against the output box, and it is centred in the space that
+  is left, so a two-field page does not leave it pinned to the top of a mostly
+  empty window.
 - A scan never takes a default handler. Only Install extensions does that, and
   only when you press it.
 - Every tool opens with its own name in the header, so a page with no hand-built
