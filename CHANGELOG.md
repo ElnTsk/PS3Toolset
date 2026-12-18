@@ -4,6 +4,22 @@ Versions follow `MAJOR.MINOR.PATCH`, with `-beta` on a build that has not been
 through a release cycle yet. `version.txt` is the shipped truth; the feed the
 toolset reads names the same string.
 
+## v1.0.3-beta
+
+A label is no longer allowed to be cut off.
+
+- The label column is measured from the widest label on the page instead of
+  being a fixed 148 px strip, so a long label is written out rather than run
+  through with an ellipsis. The two save-data tools carry a sixty-seven
+  character label and were the ones showing it.
+- The column grows up to half the row and no further, so a short form stays
+  compact and an entry box always keeps its own half.
+- Inputs still start on one vertical edge and labels still end on the colon, so
+  a form reads as a table; the column now fits the page instead of the page
+  bending around the column.
+- The drag-and-drop target is centred in the space left under the controls,
+  holding its 22 px gap from whatever is above it.
+
 ## v1.0.2-beta
 
 File types register, scan and repair. A double-click opens the right tool.

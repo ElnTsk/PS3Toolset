@@ -2621,6 +2621,23 @@ struct Release {
 /// open the app to do. The build-level detail lives in the work notes.
 const CHANGELOG: &[Release] = &[
     Release {
+        version: "v1.0.3 Beta",
+        lede: "A label is no longer allowed to be cut off. The label column is \
+               measured per page now, so the longest one on the save-data tools \
+               reads in full and every input still starts at the same edge.",
+        groups: &[
+            (
+                "How a page looks",
+                &[
+                    "The label column is measured from the widest label on the page instead of being a fixed 148 px strip, so a long label is written out rather than run through with an ellipsis.",
+                    "The column grows up to half the row and no further. A short form stays compact; the two save-data pages that carry a sixty-seven character label read in full and still leave the entry box its own half.",
+                    "Every input on a page still starts on the same vertical edge and every label still ends on its colon, so the form reads as a table - the column just fits the page instead of the page bending around the column.",
+                    "The drag-and-drop target sits dead centre in the space left under the controls, holding its 22 px gap from whatever is above it.",
+                ],
+            ),
+        ],
+    },
+    Release {
         version: "v1.0.2 Beta",
         lede: "A double-click on a PKG, SELF or SFO now opens the right tool, and \
                moving the exe no longer breaks it. Once you register the file types \
@@ -4984,14 +5001,14 @@ const FIELD_LABEL_W: f32 = 148.0;
 /// One input row: label in a fixed column, entry filling the rest, secondary
 /// pickers trailing it. The picker buttons are drawn bare (no frame) so they
 /// read as part of the entry rather than competing with Run.
-fn show_field_row(ui: &mut egui::Ui, fdef: &FieldDef, fval: &mut FieldValue) {
+fn show_field_row(ui: &mut egui::Ui, fdef: &FieldDef, fval: &mut FieldValue, label_w: f32) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         // Right-aligned inside its column, the way the transcribed panels draw
         // their captions: the entry boxes line up and the labels line up on the
         // colon, so the form reads as a table instead of a ragged staircase.
         ui.allocate_ui_with_layout(
-            egui::vec2(FIELD_LABEL_W, 22.0),
+            egui::vec2(label_w, 22.0),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
                 ui.add(
@@ -5115,9 +5132,39 @@ fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 fn show_fields(ui: &mut egui::Ui, fields: &mut Vec<(FieldDef, FieldValue)>) {
+    let label_w = label_column_width(ui, fields);
     for (fdef, fval) in fields.iter_mut() {
-        show_field_row(ui, fdef, fval);
+        show_field_row(ui, fdef, fval, label_w);
     }
+}
+
+/// Widest label on a page, clamped.
+///
+/// The column has to be one number per page or the rows stop lining up on the
+/// colon, but a fixed 148 px clipped `Output RAP (blank = beside the RIF):` to
+/// `Output RAP (blank = besi...` and left the tooltip doing the job of the
+/// label. Measured once, from the text as it will actually be laid out, and
+/// capped so one long label does not push every entry box off the page.
+fn label_column_width(ui: &egui::Ui, fields: &[(FieldDef, FieldValue)]) -> f32 {
+    let mut w = FIELD_LABEL_W;
+    for (f, _) in fields {
+        let text_w = ui.fonts(|fo| {
+            fo.layout_no_wrap(
+                f.label.to_owned(),
+                egui::FontId::proportional(12.0),
+                egui::Color32::WHITE,
+            )
+            .size()
+            .x
+        });
+        w = w.max(text_w + 8.0);
+    }
+    // Cap is a share of the row, not a fixed strip: the two save-data pages
+    // carry a 67-character label ("Secure file IDs (NAME=HEX;...") that clipped
+    // even at 236 px, and a clipped label is a broken label. Half the row is
+    // the ceiling so the entry box keeps its own half.
+    let ceiling = (ui.available_width() * 0.5).clamp(FIELD_LABEL_W, 380.0);
+    w.clamp(FIELD_LABEL_W, ceiling)
 }
 
 /// The two Eboot signers write a SELF; the decrypter writes an ELF. The output
@@ -7786,6 +7833,7 @@ fn show_runner_mode(
             let covered = apply_panel_bindings(&runner.tool_name, st, &mut runner.fields);
             if !for_shot && covered.len() < runner.fields.len() {
                 let n = runner.fields.len() - covered.len();
+                let label_w = label_column_width(ui, &runner.fields);
                 egui::CollapsingHeader::new(
                     egui::RichText::new(format!("Inputs ({} to fill)", n))
                         .color(egui::Color32::from_rgb(148, 163, 184))
@@ -7795,7 +7843,7 @@ fn show_runner_mode(
                 .show(ui, |ui| {
                     for (i, (fdef, fval)) in runner.fields.iter_mut().enumerate() {
                         if !covered.contains(&i) {
-                            show_field_row(ui, fdef, fval);
+                            show_field_row(ui, fdef, fval, label_w);
                         }
                     }
                 });

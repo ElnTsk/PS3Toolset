@@ -21,5 +21,5 @@
 # name the same version, and `publish.ps1` writes both from here for exactly
 # that reason.
 
-version=1.0.2-beta
-notes=Drop panel is centred in the space left on every tool page.
+version=1.0.3-beta
+notes=Long labels read in full: the label column is measured per page.
