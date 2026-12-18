@@ -22,4 +22,4 @@
 # that reason.
 
 version=1.0.2-beta
-notes=UI cleanup: every page opens with its tool name in the header, labels and inputs line up in one column, browse buttons are quiet, the output box reads as a console and says No output yet, and the header is one line instead of three.
+notes=UI cleanup: one-line header, aligned labels, quiet browse buttons, real output console.
