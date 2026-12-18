@@ -22,4 +22,4 @@
 # that reason.
 
 version=1.0.2-beta
-notes=File types install, scan, repair. Double-click opens the right tool.
+notes=Drag and drop target moved into the page's empty space.

@@ -23,6 +23,9 @@ File types register, scan and repair. A double-click opens the right tool.
 - Double-click a PKG and the PKG Viewer opens on its own, filling the window - no
   sidebar, no category tree, no update gate. The slim bar along the top says
   `PS3 All-in-One` and holds one button back to the full toolset.
+- The drag-and-drop target sits in the empty space under a tool's controls
+  instead of a banner across the top, so a page is no longer pushed down to say
+  something you only read once.
 - A scan never takes a default handler. Only Install extensions does that, and
   only when you press it.
 

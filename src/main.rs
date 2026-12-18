@@ -2638,6 +2638,7 @@ const CHANGELOG: &[Release] = &[
                     "Double-click a PKG and the PKG Viewer opens on its own and fills the window - no sidebar, no category tree, no update gate.",
                     "The slim bar along the top says PS3 All-in-One and holds one button back to the full toolset.",
                     "The Back button that did nothing in that window is gone.",
+                    "The drag-and-drop target now sits in the empty space under a tool's controls instead of a banner across the top, so a page is not pushed down to say something you read once.",
                 ],
             ),
         ],
@@ -7625,14 +7626,10 @@ fn show_runner_mode(
     // handler works without this zone, but a feature nobody can see is a
     // feature nobody uses - the fields look like they only take a typed path.
     //
-    // The hex editor is the exception: its whole body is empty until a file is
-    // loaded, so it puts the same words in the middle of that dead space
-    // instead of a box at the top. Two hints on one page would read like a
-    // form with a sticker on it.
-    if runner.native_func != "hex_editor" {
-        drop_zone(ui, runner);
-    }
-
+    // Drawn at the end of the page, in whatever space the controls left behind
+    // (see the call after the output console). The hex editor is still the
+    // exception: its whole body is empty until a file is loaded, so it puts the
+    // same words in the middle of that dead space instead.
     // The hex editor owns its own surface: it is not a form, has no fields and
     // no Run button, so it short-circuits before any panel or field rendering.
     if runner.native_func == "hex_editor" {
@@ -7799,6 +7796,15 @@ fn show_runner_mode(
                     );
                 });
         });
+
+    // The drop zone sits in the dead space under the page's own controls, not
+    // as a strip across the top. A strip at the top pushed everything down to
+    // say something the reader only needs once, and on a page with two fields
+    // it was the loudest thing on screen. Down here it fills what is left, the
+    // same way the hex editor's empty body does - and on a page that is already
+    // full it draws nothing at all, because the fields are the hint.
+    drop_zone(ui, runner);
+
     close
 }
 
@@ -7900,22 +7906,45 @@ fn drop_banner_text(runner: &ToolRunner) -> Option<(&'static str, &'static str)>
 
 /// The drop zone itself.
 ///
-/// A panel rather than a line of text: on every page that takes a drop, the
-/// top of the page carries a box the size of a button row, framed in the same
-/// cyan the app uses for live controls. While files are held over the window it
-/// fills in and thickens, so a reader who is mid-drag can see the page is armed
-/// before they let go. The line inside names what the release will do.
+/// A panel in the empty space the page's own controls leave behind, framed in
+/// the same cyan the app uses for live controls. While files are held over the
+/// window it fills in and thickens, so a reader who is mid-drag can see the page
+/// is armed before they let go. The line inside names what the release will do.
+///
+/// Height is the leftover space, clamped: a page with a couple of fields gets a
+/// box roughly the size of the hex editor's, a page that already fills the
+/// window gets nothing. A 58 px strip across the top - where this used to live -
+/// said the same thing while pushing every control down and reading as the
+/// loudest element on a two-field form.
 fn drop_zone(ui: &mut egui::Ui, runner: &ToolRunner) {
     let Some((line, sub)) = drop_banner_text(runner) else {
         return;
     };
+
+    // Below this there is no room for a panel, only a sliver. Say nothing: the
+    // inputs are right there, and a squeezed box reads as a broken widget.
+    const MIN_H: f32 = 120.0;
+    const MAX_H: f32 = 340.0;
+
+    let outer_width = ui.available_width().max(240.0);
+    let leftover = ui.available_height();
+    if !(leftover >= MIN_H) {
+        return;
+    }
+    let width = (outer_width - 24.0).clamp(240.0, 720.0);
+    let height = (leftover - 8.0).clamp(MIN_H, MAX_H);
+
+    let (outer, _) =
+        ui.allocate_exact_size(egui::vec2(outer_width, height + 8.0), egui::Sense::hover());
+    // Anchored to the top of the leftover space and centred across it, not
+    // centred in it: inside a scroll area `leftover` is unbounded, and a box
+    // centred in an infinite rect lands off screen.
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(outer.center().x - width / 2.0, outer.top()),
+        egui::vec2(width, height),
+    );
+
     let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
-
-    let width = ui.available_width().max(240.0);
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(width, 58.0), egui::Sense::hover());
-    let painter = ui.painter_at(rect);
-
     let (fill, edge, weight) = if hovering {
         (
             egui::Color32::from_rgb(12, 48, 62),
@@ -7924,34 +7953,36 @@ fn drop_zone(ui: &mut egui::Ui, runner: &ToolRunner) {
         )
     } else {
         (
-            egui::Color32::from_rgb(11, 22, 32),
-            egui::Color32::from_rgba_unmultiplied(34, 211, 238, 120),
+            egui::Color32::from_rgb(9, 18, 28),
+            egui::Color32::from_rgba_unmultiplied(34, 211, 238, 150),
             1.5,
         )
     };
-    painter.rect_filled(rect, 8.0, fill);
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, 10.0, fill);
     painter.rect_stroke(
         rect,
-        8.0,
+        10.0,
         egui::Stroke::new(weight, edge),
         egui::StrokeKind::Inside,
     );
     painter.text(
-        rect.center() - egui::vec2(0.0, 9.0),
+        rect.center() - egui::vec2(0.0, 14.0),
         egui::Align2::CENTER_CENTER,
         line,
-        egui::FontId::proportional(14.5),
+        egui::FontId::proportional(20.0),
         egui::Color32::from_rgb(226, 232, 240),
     );
-    painter.text(
-        rect.center() + egui::vec2(0.0, 11.0),
-        egui::Align2::CENTER_CENTER,
-        sub,
-        egui::FontId::proportional(11.5),
-        egui::Color32::from_rgb(100, 116, 139),
-    );
-
-    ui.add_space(10.0);
+    if !sub.is_empty() {
+        painter.text(
+            rect.center() + egui::vec2(0.0, 14.0),
+            egui::Align2::CENTER_CENTER,
+            sub,
+            egui::FontId::proportional(12.5),
+            egui::Color32::from_rgb(100, 116, 139),
+        );
+    }
 }
 
 /// The hex editor's empty body, as a drop target.
