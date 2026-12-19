@@ -21,5 +21,5 @@
 # name the same version, and `publish.ps1` writes both from here for exactly
 # that reason.
 
-version=1.0.3-beta
-notes=Long labels read in full: the label column is measured per page.
+version=1.0.4-beta
+notes=Drop a file and the tool runs: the path lands in the first empty input and the work starts on release.

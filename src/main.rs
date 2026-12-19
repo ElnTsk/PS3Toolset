@@ -348,6 +348,15 @@ struct ToolRunner {
     /// Last output path this dialog filled in itself. Empty once the user owns
     /// the value, so a typed path is never overwritten.
     auto_out: String,
+    /// Set by a drop that landed in a field. Consumed on the next frame, which
+    /// starts the tool the way the Run button would. A drop that only fills a
+    /// box and then waits for a second click is a drop that went half way.
+    autostart: bool,
+    /// Cached answer to the drop-runs question: same predicate as the Run
+    /// button (`native_func != "sfo_editor_panel" && !panel_has_action`),
+    /// computed once here in `new` because the hot path answers it every frame
+    /// and `panel_for` builds a whole PanelSpec just to say yes or no.
+    runs_on_drop: bool,
     /// Set when the tool has a transcribed original-look panel.
     panel: Option<panels::PanelState>,
     /// The console this session is running as. Attached when the runner is
@@ -375,6 +384,11 @@ impl ToolRunner {
             };
             (f.clone(), val)
         }).collect();
+        // One panel_for here serves both the seeded panel and the cached
+        // drop-runs answer; the hot path never asks again.
+        let panel_spec = panels::panel_for(tool.name);
+        let runs_on_drop = tool.native_func != "sfo_editor_panel"
+            && !panel_spec.as_ref().map(panels::panel_has_action).unwrap_or(false);
         Self {
             tool_name: tool.name.to_string(),
             tool_desc: tool.desc.to_string(),
@@ -384,7 +398,9 @@ impl ToolRunner {
             native_func: tool.native_func.to_string(),
             progress: Arc::new(Mutex::new(0)),
             auto_out: String::new(),
-            panel: panels::panel_for(tool.name).map(|mut spec| {
+            autostart: false,
+            runs_on_drop,
+            panel: panel_spec.map(|mut spec| {
                 panels::caption_bindings(&mut spec.items, &caption_map(tool.name));
                 panels::PanelState::seeded(&spec)
             }),
@@ -415,17 +431,17 @@ impl ToolRunner {
             let _ = fdef;
         }
 
-        *running.lock().unwrap() = true;
-        *output.lock().unwrap() = String::new();
-        *progress.lock().unwrap() = 0;
+        *lock_runner(&running, "running") = true;
+        *lock_runner(&output, "output") = String::new();
+        *lock_runner(&progress, "progress") = 0;
 
         // The Liberator runs as a console, not as an anonymous process. Without
         // the identity the run has no account to liberate for, and it would fail
         // further down inside the crypto with a message about a missing key
         // rather than a message about a missing setting.
         if identity_required(&func) && self.identity.is_none() {
-            *running.lock().unwrap() = false;
-            *output.lock().unwrap() = "[Blocked] The PS3 Liberator runs as your console.\n\
+            *lock_runner(&running, "running") = false;
+            *lock_runner(&output, "output") = "[Blocked] The PS3 Liberator runs as your console.\n\
                  Set the console keys first: sidebar, bottom, \"Console keys...\".\n"
                 .to_string();
             return;
@@ -444,9 +460,9 @@ impl ToolRunner {
             let output_clone = output.clone();
 
             let progress_cb = move |pct: u32, msg: &str| {
-                *progress_clone.lock().unwrap() = pct;
+                *lock_runner(&progress_clone, "progress") = pct;
                 if !msg.is_empty() {
-                    let mut o = output_clone.lock().unwrap();
+                    let mut o = lock_runner(&output_clone, "output");
                     o.push_str(&format!("{:3}% {}\n", pct, msg));
                 }
             };
@@ -454,7 +470,7 @@ impl ToolRunner {
             let result = run_native_func(&func, &args, &bools, &progress_cb);
             let elapsed = start.elapsed().as_secs_f64();
 
-            let mut o = output.lock().unwrap();
+            let mut o = lock_runner(&output, "output");
             if let Some(s) = &stamp {
                 o.push_str(s);
             }
@@ -467,8 +483,26 @@ impl ToolRunner {
                     o.push_str(&format!("\n[Error: {}]\n", e));
                 }
             }
-            *running.lock().unwrap() = false;
+            *lock_runner(&running, "running") = false;
         });
+    }
+}
+
+/// Locks one of the runner's shared cells. A poisoned mutex reports instead
+/// of taking the window down.
+///
+/// Poison means a run thread panicked while holding the guard. The cells hold
+/// only a bool, a u32 or a String with no cross-field invariant, so the guard
+/// is taken back through `into_inner` and the frame keeps drawing. The one
+/// report goes to stderr, which the console build attaches via
+/// `attach_parent_console`.
+fn lock_runner<'a, T>(cell: &'a Mutex<T>, what: &str) -> std::sync::MutexGuard<'a, T> {
+    match cell.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            eprintln!("[runner] {} lock poisoned; recovered", what);
+            poisoned.into_inner()
+        }
     }
 }
 
@@ -501,10 +535,6 @@ fn external_reason(func: &str) -> Option<&'static str> {
 }
 
 fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn Fn(u32, &str)) -> Result<String, String> {
-    let err = |e: io::Error| e.to_string();
-    use std::io;
-    use std::path::Path;
-
     // The UI refuses to offer these, but the dispatcher refuses them too: a
     // launch can arrive from a script or a stale saved form, not only a click.
     // One gate, checked at the point of action rather than the point of paint.
@@ -513,625 +543,745 @@ fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn F
     }
 
     match func {
-        "psn_liberate" => {
-            let a = |i: usize| -> &str {
-                let s = args.get(i).map(|s| s.trim()).unwrap_or("");
-                // PowerShell drops empty arguments passed to native exes, so
-                // "-" is the placeholder a blank field is written as.
-                if s == "-" { "" } else { s }
-            };
-            let path = |i: usize| -> Option<std::path::PathBuf> {
-                let s = a(i);
-                if s.is_empty() { None } else { Some(Path::new(s).to_path_buf()) }
-            };
-            let out_dir_opt = path(6);
-            let passthrough = bools.first().copied().unwrap_or(false);
-            let raw_extra = a(9);
-            // The Extra menu's "Liberate ..." entries mostly ride the same
-            // pipeline as the output buttons - the form already says what to
-            // build - so they fall through to `liberate`. PS2 is the exception:
-            // it also writes the placeholder licence the PS2 emulator wants.
-            let extra = match raw_extra {
-                "liberate_ps1" | "liberate_mini" | "liberate_dlc" | "liberate_theme"
-                | "liberate_avatar" => "",
-                other => other,
-            };
-            let keys_file = assoc::keys_path();
+        "psn_liberate" => native_psn_liberate(args, bools, progress),
+        "hex_edit_selftest" => selftest_hex_edit(),
+        "eboot_v45_selftest" => selftest_eboot_v45(),
+        "hex_patch" => native_hex_patch(args),
+        "panel_binding_report" => native_panel_binding_report(args),
+        "sfo_editor_selftest" => native_sfo_editor_selftest(args),
+        "lastgame_customizer" => native_lastgame_customizer(args, progress),
+        "ps3game_settings" => native_ps3game_settings(args, progress),
+        "ps3rip" => native_ps3rip(args, progress),
+        "exe:" => native_launch_exe(func, args, progress),
+        "gui:" => native_launch_gui(func, progress),
+        "tool_count" => Ok(format!("{}", all_tools().len())),
+        "make_fself" | "eboot_resign" | "eboot_decrypt" | "eboot_info" | "eboot_fw_list" | "eboot_fw_resign" | "eboot_string_patch" | "get_symbols" | "get_console_id" | "edat_decrypt" | "edat_inspect" | "edat_klic_list" | "edat_license" | "klic_brute" | "edat_brute" | "eboot_brute" | "self_decrypt" | "np_free_resign" | "pfd_resign" | "ps1_memcard" | "ps2classic_crypt" => native_eboot_tools(func, args, progress),
+        "sfo_print" | "sfo_edit" | "sfb_parse" | "sfb_edit" | "pkg_info" | "pkg_view" | "pkg_extract" | "rap_to_klic" | "pkg_contentid" | "file_split" | "file_join" | "compare_elf" | "pup_extract" | "iso_extract" | "iso_inspect" | "psarc_extract" | "psarc_list" | "psarc_pack" | "archive_extract" | "dirsplit" | "pkg_build" | "hex_view" | "hard_link" | "hdd_browse" | "fat32_format" | "pup_view" | "registry_read" | "rif_to_rap" | "rap_to_klic_file" | "iso_build" | "pkg_finalize" => native_pkg_tools(func, args, progress),
+        "ftp_client_op" | "ftp_sync" | "net_serve" | "ps3netsrv_serve" | "mmras_client_op" | "mmras_serve" | "web_temp" | "web_debug" | "netsrv_merge" | "cheat_read" | "cover_upload" | "mmtm_install" | "dex_mount" | "bdemu_read" | "games_database" | "game_updates" | "game_integrity" => native_net_tools(func, args, progress),
+        "bruteforce_save" | "bsd_patch" | "bsd_apply" | "bsd_global" | "bsd_games" | "bsd_unlock" | "retroxmb_create" | "psp2ps3_convert" | "pbp_unpack" | "create_ps3_extra" | "xmb_xml_gen" | "pbp_pack" => native_save_media_tools(func, args, progress),
+        _ if func.starts_with("exe:") => native_launch_exe(func, args, progress),
+        _ if func.starts_with("gui:") => native_launch_gui(func, progress),
+        _ => Err(format!("Unknown function: {}", func)),
+    }
+}
 
-            if !extra.is_empty() {
-                return match extra {
-                    "rif2rap" => {
-                        let dir = path(5).ok_or("Missing RIFs and RAPs Directory")?;
-                        let mut n = 0usize;
-                        let mut log = String::new();
-                        for e in std::fs::read_dir(&dir).map_err(err)? {
-                            let p = e.map_err(err)?.path();
-                            if p.extension().and_then(|s| s.to_str())
-                                .map(|s| s.eq_ignore_ascii_case("rif")) != Some(true) { continue; }
-                            match psnlib::rif_to_rap_file(&p, None, &dir) {
-                                Ok(m) => { log.push_str(&m); log.push_str("\n\n"); n += 1; }
-                                Err(e) => log.push_str(&format!("{}: {}\n", p.display(), e)),
-                            }
-                        }
-                        if n == 0 {
-                            if log.is_empty() {
-                                return Err(format!("No .rif files in {}", dir.display()));
-                            }
-                            return Err(log.trim_end().to_string());
-                        }
-                        Ok(log)
-                    }
-                    "ps2_rap" => {
-                        let cid = a(10);
-                        let cid = if cid.is_empty() {
-                            path(0).map(|p| psnlib::pkg_content_id(&p).unwrap_or_default()).unwrap_or_default()
-                        } else { cid.to_string() };
-                        let out_dir = out_dir_opt.clone().ok_or("Missing OUPUT Directory")?;
-                        std::fs::create_dir_all(&out_dir).map_err(err)?;
-                        let dest = out_dir.join(format!("{}.rap", cid));
-                        psnlib::ps2_placeholder_rap(&cid, &dest).map_err(err)
-                    }
-                    "klic_import" => {
-                        let dir = path(5).or_else(|| path(6)).ok_or("Missing a directory for Klic.log")?;
-                        let log = dir.join("Klic.log");
-                        if !log.exists() { return Err(format!("No Klic.log in {}", dir.display())); }
-                        let dest = dir.join("my_klics.txt");
-                        psnlib::klic_import(&log, &dest).map_err(err)
-                    }
-                    "install_disc" => {
-                        let src = path(6).ok_or("Missing OUPUT Directory")?;
-                        psnlib::make_pkg_install_disc(&src, &src, "PSNINSTALL", Some(progress)).map_err(err)
-                    }
-                    "update_db" => {
-                        let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-                        for i in 0..7usize {
-                            if let Some(p) = path(i) { if p.is_dir() { dirs.push(p); } }
-                        }
-                        if dirs.is_empty() { return Err("Point at least one content directory at the form".into()); }
-                        psnlib::update_database(&dirs, &out_dir_opt.clone().ok_or("Missing OUPUT Directory")?, Some(progress)).map_err(err)
-                    }
-                    "rap2klic" => {
-                        let dir = path(5).ok_or("Missing RIFs and RAPs Directory")?;
-                        psnlib::rap_dir_to_klic(&dir).map_err(err)
-                    }
-                    "liberate_ps2" => {
-                        let pkg = path(0).ok_or("Liberate PS2 Game needs a PS2 classic .pkg")?;
-                        let out_dir = out_dir_opt.clone().ok_or("Missing OUPUT Directory")?;
-                        std::fs::create_dir_all(&out_dir).map_err(err)?;
-                        psnlib::liberate_ps2_placeholder(&pkg, &out_dir, Some(progress)).map_err(err)
-                    }
-                    other => Err(format!("Unknown Extra action: {}", other)),
-                };            }
+fn native_psn_liberate(args: &[String], bools: &[bool], progress: &dyn Fn(u32, &str)) -> Result<String, String> {
+let err = |e: std::io::Error| e.to_string();
+use std::path::Path;
+    let a = |i: usize| -> &str {
+        let s = args.get(i).map(|s| s.trim()).unwrap_or("");
+        // PowerShell drops empty arguments passed to native exes, so
+        // "-" is the placeholder a blank field is written as.
+        if s == "-" { "" } else { s }
+    };
+    let path = |i: usize| -> Option<std::path::PathBuf> {
+        let s = a(i);
+        if s.is_empty() { None } else { Some(Path::new(s).to_path_buf()) }
+    };
+    let out_dir_opt = path(6);
+    let passthrough = bools.first().copied().unwrap_or(false);
+    let raw_extra = a(9);
+    // The Extra menu's "Liberate ..." entries mostly ride the same
+    // pipeline as the output buttons - the form already says what to
+    // build - so they fall through to `liberate`. PS2 is the exception:
+    // it also writes the placeholder licence the PS2 emulator wants.
+    let extra = match raw_extra {
+        "liberate_ps1" | "liberate_mini" | "liberate_dlc" | "liberate_theme"
+        | "liberate_avatar" => "",
+        other => other,
+    };
+    let keys_file = assoc::keys_path();
 
-            let mode_s = a(7);
-            let mode = psnlib::OutputMode::parse(if mode_s.is_empty() { "GAME FOLDER" } else { mode_s });
-            let resign_s = a(8);
-            let resign = psnlib::ResignTarget::parse(if resign_s.is_empty() { "none" } else { resign_s });
-            let opts = psnlib::LiberateOpts {
-                pkg: path(0),
-                game_dir: path(1),
-                unlock_dir: path(2),
-                patch_dir: path(3),
-                dlc_dir: path(4),
-                rap_dir: path(5),
-                out_dir: out_dir_opt.clone().ok_or("Missing OUPUT Directory")?,
-                mode,
-                passthrough,
-                resign,
-                keys_file,
-                content_id: a(10).to_string(),
-            };
-            psnlib::liberate(&opts, Some(progress)).map_err(err)
-        }
-        "hex_edit_selftest" => {
-            // Headless proof of the byte editor: the same splice, undo, redo,
-            // insert and typed-write paths the buttons call, run against small
-            // buffers so the behaviour is checkable without a window.
-            fn check(
-                out: &mut String,
-                ok: &mut usize,
-                bad: &mut usize,
-                name: &str,
-                pass: bool,
-                detail: String,
-            ) {
-                if pass {
-                    *ok += 1;
-                } else {
-                    *bad += 1;
+    if !extra.is_empty() {
+        return match extra {
+            "rif2rap" => {
+                let dir = path(5).ok_or("Missing RIFs and RAPs Directory")?;
+                let mut n = 0usize;
+                let mut log = String::new();
+                for e in std::fs::read_dir(&dir).map_err(err)? {
+                    let p = e.map_err(err)?.path();
+                    if p.extension().and_then(|s| s.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("rif")) != Some(true) { continue; }
+                    match psnlib::rif_to_rap_file(&p, None, &dir) {
+                        Ok(m) => { log.push_str(&m); log.push_str("\n\n"); n += 1; }
+                        Err(e) => log.push_str(&format!("{}: {}\n", p.display(), e)),
+                    }
                 }
-                out.push_str(&format!(
-                    "{} {:<38} {}\n",
-                    if pass { "OK  " } else { "FAIL" },
-                    name,
-                    detail
-                ));
-            }
-            let mut out = String::new();
-            let (mut ok, mut bad) = (0usize, 0usize);
-
-            // 1. An overwrite is reversible and replayable.
-            let mut s = HexState { data: vec![0x10, 0x20, 0x30], ..hex_state_new() };
-            let w = hex_splice(&mut s, 1, 1, vec![0xaa]).is_ok();
-            let wrote = s.data == vec![0x10, 0xaa, 0x30];
-            hex_replay(&mut s, false);
-            let undone = s.data == vec![0x10, 0x20, 0x30];
-            hex_replay(&mut s, true);
-            let redone = s.data == vec![0x10, 0xaa, 0x30];
-            check(&mut out, &mut ok, &mut bad, "overwrite writes",
-                  w && wrote, format!("{:02X?}", s.data));
-            check(&mut out, &mut ok, &mut bad, "undo restores",
-                  undone, "back to 10 20 30".to_string());
-            check(&mut out, &mut ok, &mut bad, "redo reapplies",
-                  redone, "back to 10 AA 30".to_string());
-
-            // 2. A run of adjacent byte writes collapses to one undo step.
-            let mut s = HexState { data: vec![0, 0, 0, 0], ..hex_state_new() };
-            for i in 0..4 {
-                let _ = hex_splice(&mut s, i, 1, vec![(i as u8) + 1]);
-            }
-            let stepped = s.undo.len() == 1;
-            hex_replay(&mut s, false);
-            let all_back = s.data == vec![0, 0, 0, 0];
-            check(&mut out, &mut ok, &mut bad, "four byte writes, one undo step",
-                  stepped && all_back, format!("{} step(s)", 1));
-
-            // 3. Insert grows by one and undoes back to the same length.
-            let mut s = HexState { data: vec![1, 2, 3], ..hex_state_new() };
-            let ins = hex_insert_byte(&mut s, 1).is_ok();
-            let grew = s.data == vec![1, 0, 2, 3];
-            hex_replay(&mut s, false);
-            let shrunk = s.data == vec![1, 2, 3];
-            check(&mut out, &mut ok, &mut bad, "insert byte then undo",
-                  ins && grew && shrunk, format!("{:02X?}", s.data));
-
-            // 4. Delete removes the named range and undoes it.
-            let mut s = HexState { data: vec![1, 2, 3], ..hex_state_new() };
-            let del = hex_splice(&mut s, 1, 1, Vec::new()).is_ok();
-            let cut = s.data == vec![1, 3];
-            hex_replay(&mut s, false);
-            let back = s.data == vec![1, 2, 3];
-            check(&mut out, &mut ok, &mut bad, "delete byte then undo",
-                  del && cut && back, format!("{:02X?}", s.data));
-
-            // 5. Nibble typing: two digits make one byte, then advance.
-            let mut s = HexState { data: vec![0x7f, 0x00], ..hex_state_new() };
-            hex_type_nibble(&mut s, 0, 4);
-            let half = s.data[0] == 0x4f && s.cursor == 0;
-            hex_type_nibble(&mut s, 0, 5);
-            let full = s.data[0] == 0x45 && s.cursor == 1;
-            check(&mut out, &mut ok, &mut bad, "nibble typing builds a byte",
-                  half && full, format!("7F -> 4 -> {:02X} -> 45", 0x4f));
-
-            // 6. The Write box stores the typed value's binary form.
-            let mut s = HexState { data: vec![0; 8], ..hex_state_new() };
-            let enc = crate::inspect::encode_value(
-                crate::inspect::Kind::Int(32), "1", crate::inspect::Endian::Little);
-            let written = match &enc {
-                Ok(b) => hex_splice(&mut s, 0, b.len(), b.clone()).is_ok()
-                    && s.data[..4] == [1, 0, 0, 0],
-                Err(_) => false,
-            };
-            check(&mut out, &mut ok, &mut bad, "typed write int32 1 (LE)",
-                  written, format!("{:02X?}", &s.data[..4]));
-
-            // 7. Out of range is refused by name, not truncated.
-            let refused = crate::inspect::encode_value(
-                crate::inspect::Kind::Int(8), "300", crate::inspect::Endian::Little).is_err();
-            check(&mut out, &mut ok, &mut bad, "out of range refused", refused,
-                  "300 does not fit 8 bits".to_string());
-
-            // 8. A write past the end is refused rather than growing the file.
-            let mut s = HexState { data: vec![1, 2], ..hex_state_new() };
-            let blocked = hex_splice(&mut s, 1, 2, vec![9, 9]).is_err()
-                && s.data == vec![1, 2];
-            check(&mut out, &mut ok, &mut bad, "write past end refused", blocked,
-                  "length unchanged".to_string());
-
-            // 9. Fill repeats the pattern to cover the whole range exactly.
-            let mut s = HexState { data: vec![0; 7], ..hex_state_new() };
-            let pat = crate::inspect::needle(
-                "AA BB",
-                crate::inspect::Options {
-                    target: crate::inspect::Target::Bytes,
-                    endian: crate::inspect::Endian::Little,
-                    ignore_case: false,
-                },
-            );
-            let filled = match pat {
-                Ok(n) => {
-                    let mut v = Vec::new();
-                    while v.len() < 7 {
-                        for &x in &n.bytes {
-                            if v.len() == 7 { break; }
-                            v.push(x);
-                        }
+                if n == 0 {
+                    if log.is_empty() {
+                        return Err(format!("No .rif files in {}", dir.display()));
                     }
-                    hex_splice(&mut s, 0, 7, v).is_ok()
-                        && s.data == vec![0xaa, 0xbb, 0xaa, 0xbb, 0xaa, 0xbb, 0xaa]
+                    return Err(log.trim_end().to_string());
                 }
-                Err(_) => false,
-            };
-            check(&mut out, &mut ok, &mut bad, "fill covers an odd range", filled,
-                  format!("{:02X?}", s.data));
-
-            // 10. The text column writes bytes straight through, as text.
-            let mut s = HexState { data: b"................".to_vec(), ..hex_state_new() };
-            let next = hex_write_text(&mut s, 4, "ElonTusk");
-            let typed = next.as_ref().copied() == Ok(12)
-                && &s.data[4..12] == b"ElonTusk"
-                && s.data.len() == 16;
-            check(&mut out, &mut ok, &mut bad, "text typing writes bytes",
-                  typed, format!("{:?}", String::from_utf8_lossy(&s.data[4..12])));
-
-            // 11. A text write never grows or shrinks the file, and undoes.
-            let before = s.data.len();
-            hex_replay(&mut s, false);
-            let rewound = &s.data[4..12] == b"........" && s.data.len() == before;
-            check(&mut out, &mut ok, &mut bad, "text typing undoes",
-                  rewound, "same length, bytes restored".to_string());
-
-            // 12. Text typing at the tail clips instead of failing outright.
-            let mut s = HexState { data: b"abcd".to_vec(), ..hex_state_new() };
-            let tail = hex_write_text(&mut s, 2, "XYZW").is_ok() && s.data == b"abXY";
-            check(&mut out, &mut ok, &mut bad, "text typing clips at the end",
-                  tail, format!("{:?}", String::from_utf8_lossy(&s.data)));
-
-            // 13. A byte the text column cannot render is refused, not dropped.
-            let mut s = HexState { data: b"aaaa".to_vec(), ..hex_state_new() };
-            let refused = hex_write_text(&mut s, 0, "\u{1}").is_err() && s.data == b"aaaa";
-            check(&mut out, &mut ok, &mut bad, "unprintable text refused", refused,
-                  "0x01 would render as '.'".to_string());
-
-            out.push_str(&format!("\n=== SUMMARY ===\nok={} bad={}\n", ok, bad));
-            Ok(out)
-        }
-        "eboot_v45_selftest" => {
-            // Headless proof of the three v45 tools. Everything runs against a
-            // synthetic ELF built here, so the result does not depend on a
-            // fixture being present; the real SELF round-trip runs only when
-            // one is on disk.
-            fn check(out: &mut String, ok: &mut usize, bad: &mut usize,
-                     name: &str, pass: bool, detail: String) {
-                if pass { *ok += 1; } else { *bad += 1; }
-                out.push_str(&format!("{} {:<44} {}\n",
-                    if pass { "OK  " } else { "FAIL" }, name, detail));
+                Ok(log)
             }
-            fn elf32(data: &[u8]) -> Vec<u8> {
-                const PHOFF: usize = 0x34;
-                const DOFF: usize = PHOFF + 32;
-                let mut b = vec![0u8; DOFF + data.len()];
-                b[0..4].copy_from_slice(b"\x7fELF");
-                b[4] = 1;
-                b[5] = 2;
-                b[6] = 1;
-                b[7] = 102;
-                b[0x10..0x12].copy_from_slice(&2u16.to_be_bytes());
-                b[0x12..0x14].copy_from_slice(&21u16.to_be_bytes());
-                b[0x18..0x1C].copy_from_slice(&0x1000_0000u32.to_be_bytes());
-                b[0x1C..0x20].copy_from_slice(&(PHOFF as u32).to_be_bytes());
-                b[0x2A..0x2C].copy_from_slice(&32u16.to_be_bytes());
-                b[0x2C..0x2E].copy_from_slice(&1u16.to_be_bytes());
-                b[PHOFF..PHOFF + 4].copy_from_slice(&1u32.to_be_bytes());
-                b[PHOFF + 4..PHOFF + 8].copy_from_slice(&(DOFF as u32).to_be_bytes());
-                b[PHOFF + 8..PHOFF + 12].copy_from_slice(&0x1000_0000u32.to_be_bytes());
-                b[PHOFF + 16..PHOFF + 20].copy_from_slice(&(data.len() as u32).to_be_bytes());
-                b[PHOFF + 20..PHOFF + 24].copy_from_slice(&(data.len() as u32).to_be_bytes());
-                b[PHOFF + 24..PHOFF + 28].copy_from_slice(&7u32.to_be_bytes());
-                b[DOFF..].copy_from_slice(data);
-                b
+            "ps2_rap" => {
+                let cid = a(10);
+                let cid = if cid.is_empty() {
+                    path(0).map(|p| psnlib::pkg_content_id(&p).unwrap_or_default()).unwrap_or_default()
+                } else { cid.to_string() };
+                let out_dir = out_dir_opt.clone().ok_or("Missing OUPUT Directory")?;
+                std::fs::create_dir_all(&out_dir).map_err(err)?;
+                let dest = out_dir.join(format!("{}.rap", cid));
+                psnlib::ps2_placeholder_rap(&cid, &dest).map_err(err)
             }
-            let mut out = String::new();
-            let (mut ok, mut bad) = (0usize, 0usize);
-            let dir = std::env::temp_dir().join(format!("ps3aio_v45_{}", std::process::id()));
-            let _ = std::fs::create_dir_all(&dir);
-            let missing_keys = dir.join("__no_keys__");
-
-            // 1. The key table is readable and ordered.
-            let list = ps3lib::eboot_fw_list(&missing_keys);
-            let n = list.as_ref().map(|s| s.lines().count()).unwrap_or(0);
-            check(&mut out, &mut ok, &mut bad, "fw list reads the bundled table",
-                  matches!(&list, Ok(s) if s.contains("4.81") && n > 10),
-                  format!("{} lines", n));
-
-            // 2. A version above the top keyset is refused, not downgraded.
-            let hi = crate::selfwriter::fw_target(&missing_keys, "4.85");
-            check(&mut out, &mut ok, &mut bad, "4.85 refused by name",
-                  matches!(&hi, Err(e) if e.to_string().contains("4.81")),
-                  hi.as_ref().err().map(|e| e.to_string()).unwrap_or_default());
-
-            // 3. Round-trip on a real SELF when one is on disk. The path comes
-            //    from the environment, never from a literal: this handler is
-            //    reachable in the release binary, so an absolute path here would
-            //    publish the build machine's folder layout to anyone who runs
-            //    `--run eboot_v45_selftest` or strings the exe. Absent the
-            //    variable the fixture simply does not exist and the check skips.
-            let fixture_path = match std::env::var("PS3AIO_SELFTEST_SELF") {
-                Ok(p) if !p.trim().is_empty() => std::path::PathBuf::from(p.trim()),
-                _ => std::env::temp_dir().join("PS3AIO_SELFTEST_SELF.BIN"),
-            };
-            let fixture = fixture_path.as_path();
-            if fixture.exists() {
-                let dec = dir.join("dec.ELF");
-                let r = ps3lib::eboot_resign_fw("Decrypt to ELF", fixture, &dec, "", "",
-                                               &missing_keys, None);
-                check(&mut out, &mut ok, &mut bad, "decrypt retail SELF",
-                      matches!(&r, Ok(_)) && dec.exists(),
-                      r.as_ref().err().map(|e| e.to_string()).unwrap_or_default());
-
-                if dec.exists() {
-                    let cid = "UP0001-BLES80616_00-0000000000000000";
-                    let s481 = dir.join("out481.BIN");
-                    let e1 = ps3lib::eboot_resign_fw("Encrypt (HEN NPDRM)", &dec, &s481,
-                                                     cid, "4.81", &missing_keys, None);
-                    let info = ps3lib::self_info(&s481).unwrap_or_default();
-                    check(&mut out, &mut ok, &mut bad, "resign for 4.81 stamps 0x001C",
-                          matches!(&e1, Ok(_)) && info.contains("0x001C")
-                              && info.contains("0x0004008100000000"),
-                          e1.as_ref().err().map(|e| e.to_string()).unwrap_or_default());
-
-                    let s355 = dir.join("out355.BIN");
-                    let e2 = ps3lib::eboot_resign_fw("Encrypt (HEN NPDRM)", &dec, &s355,
-                                                     cid, "3.55", &missing_keys, None);
-                    let info2 = ps3lib::self_info(&s355).unwrap_or_default();
-                    check(&mut out, &mut ok, &mut bad, "resign for 3.55 stamps 0x000A",
-                          matches!(&e2, Ok(_)) && info2.contains("0x000A")
-                              && info2.contains("0x0003005500000000"),
-                          e2.as_ref().err().map(|e| e.to_string()).unwrap_or_default());
-
-                    let bad_out = dir.join("out485.BIN");
-                    let e3 = ps3lib::eboot_resign_fw("Encrypt (HEN NPDRM)", &dec, &bad_out,
-                                                     cid, "4.85", &missing_keys, None);
-                    check(&mut out, &mut ok, &mut bad, "resign for 4.85 refused",
-                          e3.is_err() && !bad_out.exists(),
-                          e3.as_ref().err().map(|e| e.to_string()).unwrap_or_default());
-
-                    // 4. Header report on a real file names every block.
-                    let rep = ps3lib::self_info(fixture).unwrap_or_default();
-                    check(&mut out, &mut ok, &mut bad, "self_info reads a retail SELF",
-                          rep.contains("SCE header") && rep.contains("SELF header")
-                              && rep.contains("Program headers")
-                              && rep.contains("Control info"),
-                          format!("{} chars", rep.len()));
+            "klic_import" => {
+                let dir = path(5).or_else(|| path(6)).ok_or("Missing a directory for Klic.log")?;
+                let log = dir.join("Klic.log");
+                if !log.exists() { return Err(format!("No Klic.log in {}", dir.display())); }
+                let dest = dir.join("my_klics.txt");
+                psnlib::klic_import(&log, &dest).map_err(err)
+            }
+            "install_disc" => {
+                let src = path(6).ok_or("Missing OUPUT Directory")?;
+                psnlib::make_pkg_install_disc(&src, &src, "PSNINSTALL", Some(progress)).map_err(err)
+            }
+            "update_db" => {
+                let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+                for i in 0..7usize {
+                    if let Some(p) = path(i) { if p.is_dir() { dirs.push(p); } }
                 }
-            } else {
-                out.push_str("SKIP  real SELF fixture not present\n");
+                if dirs.is_empty() { return Err("Point at least one content directory at the form".into()); }
+                psnlib::update_database(&dirs, &out_dir_opt.clone().ok_or("Missing OUPUT Directory")?, Some(progress)).map_err(err)
             }
+            "rap2klic" => {
+                let dir = path(5).ok_or("Missing RIFs and RAPs Directory")?;
+                psnlib::rap_dir_to_klic(&dir).map_err(err)
+            }
+            "liberate_ps2" => {
+                let pkg = path(0).ok_or("Liberate PS2 Game needs a PS2 classic .pkg")?;
+                let out_dir = out_dir_opt.clone().ok_or("Missing OUPUT Directory")?;
+                std::fs::create_dir_all(&out_dir).map_err(err)?;
+                psnlib::liberate_ps2_placeholder(&pkg, &out_dir, Some(progress)).map_err(err)
+            }
+            other => Err(format!("Unknown Extra action: {}", other)),
+        };            }
 
-            // 5. In-place string patch: length never changes.
-            let src = dir.join("fit_in.ELF");
-            let dst = dir.join("fit_out.ELF");
-            let mut data = b"HELLO WORLD\0\0\0\0\0".to_vec();
-            data.extend_from_slice(&0u32.to_be_bytes());
-            let orig = elf32(&data);
-            std::fs::write(&src, &orig).unwrap();
-            let p1 = ps3lib::eboot_string_patch(&src, &dst, "HELLO", "HI", None);
-            let o1 = std::fs::read(&dst).unwrap_or_default();
-            check(&mut out, &mut ok, &mut bad, "string patch overwrites in place",
-                  matches!(&p1, Ok(s) if s.contains("in place"))
-                      && o1.len() == orig.len()
-                      && o1.windows(2).any(|w| w == b"HI"),
-                  p1.as_ref().err().map(|e| e.to_string()).unwrap_or_default());
+    let mode_s = a(7);
+    let mode = psnlib::OutputMode::parse(if mode_s.is_empty() { "GAME FOLDER" } else { mode_s });
+    let resign_s = a(8);
+    let resign = psnlib::ResignTarget::parse(if resign_s.is_empty() { "none" } else { resign_s });
+    let opts = psnlib::LiberateOpts {
+        pkg: path(0),
+        game_dir: path(1),
+        unlock_dir: path(2),
+        patch_dir: path(3),
+        dlc_dir: path(4),
+        rap_dir: path(5),
+        out_dir: out_dir_opt.clone().ok_or("Missing OUPUT Directory")?,
+        mode,
+        passthrough,
+        resign,
+        keys_file,
+        content_id: a(10).to_string(),
+    };
+    psnlib::liberate(&opts, Some(progress)).map_err(err)
+}
 
-            // 6. Longer replacement relocates and repoints.
-            let src2 = dir.join("grow_in.ELF");
-            let dst2 = dir.join("grow_out.ELF");
-            let mut data2 = b"HELLO\0".to_vec();
-            data2.extend_from_slice(&[0u8; 6]);
-            data2.extend_from_slice(&0x1000_0000u32.to_be_bytes());
-            let orig2 = elf32(&data2);
-            std::fs::write(&src2, &orig2).unwrap();
-            let p2 = ps3lib::eboot_string_patch(&src2, &dst2, "HELLO", "HELLO WORLD", None);
-            let o2 = std::fs::read(&dst2).unwrap_or_default();
-            let ptr_off = 0x54 + 12;
-            let new_v = if o2.len() >= ptr_off + 4 {
-                u32::from_be_bytes(o2[ptr_off..ptr_off + 4].try_into().unwrap())
-            } else { 0 };
-            check(&mut out, &mut ok, &mut bad, "string patch relocates when longer",
-                  matches!(&p2, Ok(s) if s.contains("appended"))
-                      && o2.len() > orig2.len()
-                      && new_v != 0x1000_0000,
-                  format!("ptr -> 0x{:08X}", new_v));
-
-            // 7. An encrypted SELF is refused with the reason, not a bad patch.
-            let selfp = dir.join("fake.self");
-            let mut sb = vec![0u8; 0x100];
-            sb[0..4].copy_from_slice(&0x5343_4500u32.to_be_bytes());
-            std::fs::write(&selfp, &sb).unwrap();
-            let p3 = ps3lib::eboot_string_patch(&selfp, &dir.join("x.ELF"), "A", "B", None);
-            check(&mut out, &mut ok, &mut bad, "encrypted SELF refused",
-                  matches!(&p3, Err(e) if e.to_string().contains("decrypt")),
-                  p3.as_ref().err().map(|e| e.to_string()).unwrap_or_default());
-
-            // 8. Header report on a plain ELF, and junk rejected.
-            let rep2 = ps3lib::self_info(&src2).unwrap_or_default();
-            let junk = dir.join("junk.bin");
-            std::fs::write(&junk, vec![0u8; 64]).unwrap();
-            check(&mut out, &mut ok, &mut bad, "self_info reads a plain ELF",
-                  rep2.contains("ELF header") && rep2.contains("PT_LOAD")
-                      && ps3lib::self_info(&junk).is_err(),
-                  format!("{} chars", rep2.len()));
-
-            let _ = std::fs::remove_dir_all(&dir);
-            out.push_str(&format!("\n=== SUMMARY ===\nok={} bad={}\n", ok, bad));
-            Ok(out)
+fn selftest_hex_edit() -> Result<String, String> {
+    // Headless proof of the byte editor: the same splice, undo, redo,
+    // insert and typed-write paths the buttons call, run against small
+    // buffers so the behaviour is checkable without a window.
+    fn check(
+        out: &mut String,
+        ok: &mut usize,
+        bad: &mut usize,
+        name: &str,
+        pass: bool,
+        detail: String,
+    ) {
+        if pass {
+            *ok += 1;
+        } else {
+            *bad += 1;
         }
-        "hex_patch" => {
-            // Patches a file at an offset with a typed value, through the same
-            // encode and splice the editor uses. The GUI path adds a window, a
-            // cursor and an undo stack; the bytes land here.
-            let path = args.first().ok_or("Missing input file")?;
-            let out = args.get(1).ok_or("Missing output file")?;
-            let off_s = args.get(2).ok_or("Missing offset")?;
-            let kind_s = args.get(3).ok_or("Missing type")?;
-            let val = args.get(4).ok_or("Missing value")?;
-            let off = hex_parse_offset(off_s)
-                .ok_or_else(|| format!("'{}' is not an offset", off_s))?;
-            let kind = match kind_s.to_ascii_lowercase().as_str() {
-                "u8" => crate::inspect::Kind::Int(8),
-                "u16" => crate::inspect::Kind::Int(16),
-                "u24" => crate::inspect::Kind::Int(24),
-                "u32" => crate::inspect::Kind::Int(32),
-                "u64" => crate::inspect::Kind::Int(64),
-                "f16" => crate::inspect::Kind::Float(16),
-                "f32" => crate::inspect::Kind::Float(32),
-                "f64" => crate::inspect::Kind::Float(64),
-                "utf8" => crate::inspect::Kind::Utf8,
-                "utf16" => crate::inspect::Kind::Utf16,
-                other => return Err(format!("unknown type '{}'", other)),
-            };
-            let endian = match args.get(5).map(|s| s.as_str()).unwrap_or("le") {
-                "be" | "BE" => crate::inspect::Endian::Big,
-                _ => crate::inspect::Endian::Little,
-            };
-            let mut st = HexState { data: std::fs::read(path).map_err(err)?, ..hex_state_new() };
-            let bytes = crate::inspect::encode_value(kind, val, endian)?;
-            let n = bytes.len();
-            let before = st.data.get(off..off + n).map(|s| s.to_vec());
-            hex_splice(&mut st, off, n, bytes.clone())?;
-            std::fs::write(out, &st.data).map_err(err)?;
-            let hex: Vec<String> = bytes.iter().map(|b| format!("{:02X}", b)).collect();
-            Ok(format!(
-                "{} = {} -> {} bytes at 0x{:X} [{}] (was {})\nwrote {} bytes to {}",
-                kind.label(),
-                val,
-                n,
-                off,
-                hex.join(" "),
-                before
-                    .map(|b| b.iter().map(|x| format!("{:02X}", x)).collect::<Vec<_>>().join(" "))
-                    .unwrap_or_else(|| "past end".to_string()),
-                st.data.len(),
-                out
-            ))
+        out.push_str(&format!(
+            "{} {:<38} {}\n",
+            if pass { "OK  " } else { "FAIL" },
+            name,
+            detail
+        ));
+    }
+    let mut out = String::new();
+    let (mut ok, mut bad) = (0usize, 0usize);
+
+    // 1. An overwrite is reversible and replayable.
+    let mut s = HexState { data: vec![0x10, 0x20, 0x30], ..hex_state_new() };
+    let w = hex_splice(&mut s, 1, 1, vec![0xaa]).is_ok();
+    let wrote = s.data == vec![0x10, 0xaa, 0x30];
+    hex_replay(&mut s, false);
+    let undone = s.data == vec![0x10, 0x20, 0x30];
+    hex_replay(&mut s, true);
+    let redone = s.data == vec![0x10, 0xaa, 0x30];
+    check(&mut out, &mut ok, &mut bad, "overwrite writes",
+          w && wrote, format!("{:02X?}", s.data));
+    check(&mut out, &mut ok, &mut bad, "undo restores",
+          undone, "back to 10 20 30".to_string());
+    check(&mut out, &mut ok, &mut bad, "redo reapplies",
+          redone, "back to 10 AA 30".to_string());
+
+    // 2. A run of adjacent byte writes collapses to one undo step.
+    let mut s = HexState { data: vec![0, 0, 0, 0], ..hex_state_new() };
+    for i in 0..4 {
+        let _ = hex_splice(&mut s, i, 1, vec![(i as u8) + 1]);
+    }
+    let stepped = s.undo.len() == 1;
+    hex_replay(&mut s, false);
+    let all_back = s.data == vec![0, 0, 0, 0];
+    check(&mut out, &mut ok, &mut bad, "four byte writes, one undo step",
+          stepped && all_back, format!("{} step(s)", 1));
+
+    // 3. Insert grows by one and undoes back to the same length.
+    let mut s = HexState { data: vec![1, 2, 3], ..hex_state_new() };
+    let ins = hex_insert_byte(&mut s, 1).is_ok();
+    let grew = s.data == vec![1, 0, 2, 3];
+    hex_replay(&mut s, false);
+    let shrunk = s.data == vec![1, 2, 3];
+    check(&mut out, &mut ok, &mut bad, "insert byte then undo",
+          ins && grew && shrunk, format!("{:02X?}", s.data));
+
+    // 4. Delete removes the named range and undoes it.
+    let mut s = HexState { data: vec![1, 2, 3], ..hex_state_new() };
+    let del = hex_splice(&mut s, 1, 1, Vec::new()).is_ok();
+    let cut = s.data == vec![1, 3];
+    hex_replay(&mut s, false);
+    let back = s.data == vec![1, 2, 3];
+    check(&mut out, &mut ok, &mut bad, "delete byte then undo",
+          del && cut && back, format!("{:02X?}", s.data));
+
+    // 5. Nibble typing: two digits make one byte, then advance.
+    let mut s = HexState { data: vec![0x7f, 0x00], ..hex_state_new() };
+    hex_type_nibble(&mut s, 0, 4);
+    let half = s.data[0] == 0x4f && s.cursor == 0;
+    hex_type_nibble(&mut s, 0, 5);
+    let full = s.data[0] == 0x45 && s.cursor == 1;
+    check(&mut out, &mut ok, &mut bad, "nibble typing builds a byte",
+          half && full, format!("7F -> 4 -> {:02X} -> 45", 0x4f));
+
+    // 6. The Write box stores the typed value's binary form.
+    let mut s = HexState { data: vec![0; 8], ..hex_state_new() };
+    let enc = crate::inspect::encode_value(
+        crate::inspect::Kind::Int(32), "1", crate::inspect::Endian::Little);
+    let written = match &enc {
+        Ok(b) => hex_splice(&mut s, 0, b.len(), b.clone()).is_ok()
+            && s.data[..4] == [1, 0, 0, 0],
+        Err(_) => false,
+    };
+    check(&mut out, &mut ok, &mut bad, "typed write int32 1 (LE)",
+          written, format!("{:02X?}", &s.data[..4]));
+
+    // 7. Out of range is refused by name, not truncated.
+    let refused = crate::inspect::encode_value(
+        crate::inspect::Kind::Int(8), "300", crate::inspect::Endian::Little).is_err();
+    check(&mut out, &mut ok, &mut bad, "out of range refused", refused,
+          "300 does not fit 8 bits".to_string());
+
+    // 8. A write past the end is refused rather than growing the file.
+    let mut s = HexState { data: vec![1, 2], ..hex_state_new() };
+    let blocked = hex_splice(&mut s, 1, 2, vec![9, 9]).is_err()
+        && s.data == vec![1, 2];
+    check(&mut out, &mut ok, &mut bad, "write past end refused", blocked,
+          "length unchanged".to_string());
+
+    // 9. Fill repeats the pattern to cover the whole range exactly.
+    let mut s = HexState { data: vec![0; 7], ..hex_state_new() };
+    let pat = crate::inspect::needle(
+        "AA BB",
+        crate::inspect::Options {
+            target: crate::inspect::Target::Bytes,
+            endian: crate::inspect::Endian::Little,
+            ignore_case: false,
+        },
+    );
+    let filled = match pat {
+        Ok(n) => {
+            let mut v = Vec::new();
+            while v.len() < 7 {
+                for &x in &n.bytes {
+                    if v.len() == 7 { break; }
+                    v.push(x);
+                }
+            }
+            hex_splice(&mut s, 0, 7, v).is_ok()
+                && s.data == vec![0xaa, 0xbb, 0xaa, 0xbb, 0xaa, 0xbb, 0xaa]
         }
-        "tool_count" => {
-            // The catalogue's own count, so the download page can print the
-            // number the binary actually has instead of a typed one.
-            Ok(format!("{}", all_tools().len()))
+        Err(_) => false,
+    };
+    check(&mut out, &mut ok, &mut bad, "fill covers an odd range", filled,
+          format!("{:02X?}", s.data));
+
+    // 10. The text column writes bytes straight through, as text.
+    let mut s = HexState { data: b"................".to_vec(), ..hex_state_new() };
+    let next = hex_write_text(&mut s, 4, "ElonTusk");
+    let typed = next.as_ref().copied() == Ok(12)
+        && &s.data[4..12] == b"ElonTusk"
+        && s.data.len() == 16;
+    check(&mut out, &mut ok, &mut bad, "text typing writes bytes",
+          typed, format!("{:?}", String::from_utf8_lossy(&s.data[4..12])));
+
+    // 11. A text write never grows or shrinks the file, and undoes.
+    let before = s.data.len();
+    hex_replay(&mut s, false);
+    let rewound = &s.data[4..12] == b"........" && s.data.len() == before;
+    check(&mut out, &mut ok, &mut bad, "text typing undoes",
+          rewound, "same length, bytes restored".to_string());
+
+    // 12. Text typing at the tail clips instead of failing outright.
+    let mut s = HexState { data: b"abcd".to_vec(), ..hex_state_new() };
+    let tail = hex_write_text(&mut s, 2, "XYZW").is_ok() && s.data == b"abXY";
+    check(&mut out, &mut ok, &mut bad, "text typing clips at the end",
+          tail, format!("{:?}", String::from_utf8_lossy(&s.data)));
+
+    // 13. A byte the text column cannot render is refused, not dropped.
+    let mut s = HexState { data: b"aaaa".to_vec(), ..hex_state_new() };
+    let refused = hex_write_text(&mut s, 0, "\u{1}").is_err() && s.data == b"aaaa";
+    check(&mut out, &mut ok, &mut bad, "unprintable text refused", refused,
+          "0x01 would render as '.'".to_string());
+
+    out.push_str(&format!("\n=== SUMMARY ===\nok={} bad={}\n", ok, bad));
+    Ok(out)
+}
+
+fn selftest_eboot_v45() -> Result<String, String> {
+    // Headless proof of the three v45 tools. Everything runs against a
+    // synthetic ELF built here, so the result does not depend on a
+    // fixture being present; the real SELF round-trip runs only when
+    // one is on disk.
+    fn check(out: &mut String, ok: &mut usize, bad: &mut usize,
+             name: &str, pass: bool, detail: String) {
+        if pass { *ok += 1; } else { *bad += 1; }
+        out.push_str(&format!("{} {:<44} {}\n",
+            if pass { "OK  " } else { "FAIL" }, name, detail));
+    }
+    fn elf32(data: &[u8]) -> Vec<u8> {
+        const PHOFF: usize = 0x34;
+        const DOFF: usize = PHOFF + 32;
+        let mut b = vec![0u8; DOFF + data.len()];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 1;
+        b[5] = 2;
+        b[6] = 1;
+        b[7] = 102;
+        b[0x10..0x12].copy_from_slice(&2u16.to_be_bytes());
+        b[0x12..0x14].copy_from_slice(&21u16.to_be_bytes());
+        b[0x18..0x1C].copy_from_slice(&0x1000_0000u32.to_be_bytes());
+        b[0x1C..0x20].copy_from_slice(&(PHOFF as u32).to_be_bytes());
+        b[0x2A..0x2C].copy_from_slice(&32u16.to_be_bytes());
+        b[0x2C..0x2E].copy_from_slice(&1u16.to_be_bytes());
+        b[PHOFF..PHOFF + 4].copy_from_slice(&1u32.to_be_bytes());
+        b[PHOFF + 4..PHOFF + 8].copy_from_slice(&(DOFF as u32).to_be_bytes());
+        b[PHOFF + 8..PHOFF + 12].copy_from_slice(&0x1000_0000u32.to_be_bytes());
+        b[PHOFF + 16..PHOFF + 20].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        b[PHOFF + 20..PHOFF + 24].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        b[PHOFF + 24..PHOFF + 28].copy_from_slice(&7u32.to_be_bytes());
+        b[DOFF..].copy_from_slice(data);
+        b
+    }
+    let mut out = String::new();
+    let (mut ok, mut bad) = (0usize, 0usize);
+    let dir = std::env::temp_dir().join(format!("ps3aio_v45_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let missing_keys = dir.join("__no_keys__");
+
+    // 1. The key table is readable and ordered.
+    let list = ps3lib::eboot_fw_list(&missing_keys);
+    let n = list.as_ref().map(|s| s.lines().count()).unwrap_or(0);
+    check(&mut out, &mut ok, &mut bad, "fw list reads the bundled table",
+          matches!(&list, Ok(s) if s.contains("4.81") && n > 10),
+          format!("{} lines", n));
+
+    // 2. A version above the top keyset is refused, not downgraded.
+    let hi = crate::selfwriter::fw_target(&missing_keys, "4.85");
+    check(&mut out, &mut ok, &mut bad, "4.85 refused by name",
+          matches!(&hi, Err(e) if e.to_string().contains("4.81")),
+          hi.as_ref().err().map(|e| e.to_string()).unwrap_or_default());
+
+    // 3. Round-trip on a real SELF when one is on disk. The path comes
+    //    from the environment, never from a literal: this handler is
+    //    reachable in the release binary, so an absolute path here would
+    //    publish the build machine's folder layout to anyone who runs
+    //    `--run eboot_v45_selftest` or strings the exe. Absent the
+    //    variable the fixture simply does not exist and the check skips.
+    let fixture_path = match std::env::var("PS3AIO_SELFTEST_SELF") {
+        Ok(p) if !p.trim().is_empty() => std::path::PathBuf::from(p.trim()),
+        _ => std::env::temp_dir().join("PS3AIO_SELFTEST_SELF.BIN"),
+    };
+    let fixture = fixture_path.as_path();
+    if fixture.exists() {
+        let dec = dir.join("dec.ELF");
+        let r = ps3lib::eboot_resign_fw("Decrypt to ELF", fixture, &dec, "", "",
+                                       &missing_keys, None);
+        check(&mut out, &mut ok, &mut bad, "decrypt retail SELF",
+              matches!(&r, Ok(_)) && dec.exists(),
+              r.as_ref().err().map(|e| e.to_string()).unwrap_or_default());
+
+        if dec.exists() {
+            let cid = "UP0001-BLES80616_00-0000000000000000";
+            let s481 = dir.join("out481.BIN");
+            let e1 = ps3lib::eboot_resign_fw("Encrypt (HEN NPDRM)", &dec, &s481,
+                                             cid, "4.81", &missing_keys, None);
+            let info = ps3lib::self_info(&s481).unwrap_or_default();
+            check(&mut out, &mut ok, &mut bad, "resign for 4.81 stamps 0x001C",
+                  matches!(&e1, Ok(_)) && info.contains("0x001C")
+                      && info.contains("0x0004008100000000"),
+                  e1.as_ref().err().map(|e| e.to_string()).unwrap_or_default());
+
+            let s355 = dir.join("out355.BIN");
+            let e2 = ps3lib::eboot_resign_fw("Encrypt (HEN NPDRM)", &dec, &s355,
+                                             cid, "3.55", &missing_keys, None);
+            let info2 = ps3lib::self_info(&s355).unwrap_or_default();
+            check(&mut out, &mut ok, &mut bad, "resign for 3.55 stamps 0x000A",
+                  matches!(&e2, Ok(_)) && info2.contains("0x000A")
+                      && info2.contains("0x0003005500000000"),
+                  e2.as_ref().err().map(|e| e.to_string()).unwrap_or_default());
+
+            let bad_out = dir.join("out485.BIN");
+            let e3 = ps3lib::eboot_resign_fw("Encrypt (HEN NPDRM)", &dec, &bad_out,
+                                             cid, "4.85", &missing_keys, None);
+            check(&mut out, &mut ok, &mut bad, "resign for 4.85 refused",
+                  e3.is_err() && !bad_out.exists(),
+                  e3.as_ref().err().map(|e| e.to_string()).unwrap_or_default());
+
+            // 4. Header report on a real file names every block.
+            let rep = ps3lib::self_info(fixture).unwrap_or_default();
+            check(&mut out, &mut ok, &mut bad, "self_info reads a retail SELF",
+                  rep.contains("SCE header") && rep.contains("SELF header")
+                      && rep.contains("Program headers")
+                      && rep.contains("Control info"),
+                  format!("{} chars", rep.len()));
         }
-        "panel_binding_report" => {
-            // Diagnostic: how much of each tool's input list the transcribed
-            // panel actually fills. Explicit table first, positional fallback
-            // second, exactly as `show_runner` does it.
-            let mut out = String::new();
-            let mut full = 0usize;
-            let mut partial = 0usize;
-            let mut none = 0usize;
-            let verbose = args.first().map(|s| s == "-v").unwrap_or(false);
-            for t in all_tools().iter() {
-                let Some(spec) = panels::panel_for(t.name) else {
-                    continue;
+    } else {
+        out.push_str("SKIP  real SELF fixture not present\n");
+    }
+
+    // 5. In-place string patch: length never changes.
+    let src = dir.join("fit_in.ELF");
+    let dst = dir.join("fit_out.ELF");
+    let mut data = b"HELLO WORLD\0\0\0\0\0".to_vec();
+    data.extend_from_slice(&0u32.to_be_bytes());
+    let orig = elf32(&data);
+    std::fs::write(&src, &orig).unwrap();
+    let p1 = ps3lib::eboot_string_patch(&src, &dst, "HELLO", "HI", None);
+    let o1 = std::fs::read(&dst).unwrap_or_default();
+    check(&mut out, &mut ok, &mut bad, "string patch overwrites in place",
+          matches!(&p1, Ok(s) if s.contains("in place"))
+              && o1.len() == orig.len()
+              && o1.windows(2).any(|w| w == b"HI"),
+          p1.as_ref().err().map(|e| e.to_string()).unwrap_or_default());
+
+    // 6. Longer replacement relocates and repoints.
+    let src2 = dir.join("grow_in.ELF");
+    let dst2 = dir.join("grow_out.ELF");
+    let mut data2 = b"HELLO\0".to_vec();
+    data2.extend_from_slice(&[0u8; 6]);
+    data2.extend_from_slice(&0x1000_0000u32.to_be_bytes());
+    let orig2 = elf32(&data2);
+    std::fs::write(&src2, &orig2).unwrap();
+    let p2 = ps3lib::eboot_string_patch(&src2, &dst2, "HELLO", "HELLO WORLD", None);
+    let o2 = std::fs::read(&dst2).unwrap_or_default();
+    let ptr_off = 0x54 + 12;
+    let new_v = if o2.len() >= ptr_off + 4 {
+        u32::from_be_bytes(o2[ptr_off..ptr_off + 4].try_into().unwrap())
+    } else { 0 };
+    check(&mut out, &mut ok, &mut bad, "string patch relocates when longer",
+          matches!(&p2, Ok(s) if s.contains("appended"))
+              && o2.len() > orig2.len()
+              && new_v != 0x1000_0000,
+          format!("ptr -> 0x{:08X}", new_v));
+
+    // 7. An encrypted SELF is refused with the reason, not a bad patch.
+    let selfp = dir.join("fake.self");
+    let mut sb = vec![0u8; 0x100];
+    sb[0..4].copy_from_slice(&0x5343_4500u32.to_be_bytes());
+    std::fs::write(&selfp, &sb).unwrap();
+    let p3 = ps3lib::eboot_string_patch(&selfp, &dir.join("x.ELF"), "A", "B", None);
+    check(&mut out, &mut ok, &mut bad, "encrypted SELF refused",
+          matches!(&p3, Err(e) if e.to_string().contains("decrypt")),
+          p3.as_ref().err().map(|e| e.to_string()).unwrap_or_default());
+
+    // 8. Header report on a plain ELF, and junk rejected.
+    let rep2 = ps3lib::self_info(&src2).unwrap_or_default();
+    let junk = dir.join("junk.bin");
+    std::fs::write(&junk, vec![0u8; 64]).unwrap();
+    check(&mut out, &mut ok, &mut bad, "self_info reads a plain ELF",
+          rep2.contains("ELF header") && rep2.contains("PT_LOAD")
+              && ps3lib::self_info(&junk).is_err(),
+          format!("{} chars", rep2.len()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    out.push_str(&format!("\n=== SUMMARY ===\nok={} bad={}\n", ok, bad));
+    Ok(out)
+}
+
+fn native_hex_patch(args: &[String]) -> Result<String, String> {
+let err = |e: std::io::Error| e.to_string();
+    // Patches a file at an offset with a typed value, through the same
+    // encode and splice the editor uses. The GUI path adds a window, a
+    // cursor and an undo stack; the bytes land here.
+    let path = args.first().ok_or("Missing input file")?;
+    let out = args.get(1).ok_or("Missing output file")?;
+    let off_s = args.get(2).ok_or("Missing offset")?;
+    let kind_s = args.get(3).ok_or("Missing type")?;
+    let val = args.get(4).ok_or("Missing value")?;
+    let off = hex_parse_offset(off_s)
+        .ok_or_else(|| format!("'{}' is not an offset", off_s))?;
+    let kind = match kind_s.to_ascii_lowercase().as_str() {
+        "u8" => crate::inspect::Kind::Int(8),
+        "u16" => crate::inspect::Kind::Int(16),
+        "u24" => crate::inspect::Kind::Int(24),
+        "u32" => crate::inspect::Kind::Int(32),
+        "u64" => crate::inspect::Kind::Int(64),
+        "f16" => crate::inspect::Kind::Float(16),
+        "f32" => crate::inspect::Kind::Float(32),
+        "f64" => crate::inspect::Kind::Float(64),
+        "utf8" => crate::inspect::Kind::Utf8,
+        "utf16" => crate::inspect::Kind::Utf16,
+        other => return Err(format!("unknown type '{}'", other)),
+    };
+    let endian = match args.get(5).map(|s| s.as_str()).unwrap_or("le") {
+        "be" | "BE" => crate::inspect::Endian::Big,
+        _ => crate::inspect::Endian::Little,
+    };
+    let mut st = HexState { data: std::fs::read(path).map_err(err)?, ..hex_state_new() };
+    let bytes = crate::inspect::encode_value(kind, val, endian)?;
+    let n = bytes.len();
+    let before = st.data.get(off..off + n).map(|s| s.to_vec());
+    hex_splice(&mut st, off, n, bytes.clone())?;
+    std::fs::write(out, &st.data).map_err(err)?;
+    let hex: Vec<String> = bytes.iter().map(|b| format!("{:02X}", b)).collect();
+    Ok(format!(
+        "{} = {} -> {} bytes at 0x{:X} [{}] (was {})\nwrote {} bytes to {}",
+        kind.label(),
+        val,
+        n,
+        off,
+        hex.join(" "),
+        before
+            .map(|b| b.iter().map(|x| format!("{:02X}", x)).collect::<Vec<_>>().join(" "))
+            .unwrap_or_else(|| "past end".to_string()),
+        st.data.len(),
+        out
+    ))
+}
+
+fn native_panel_binding_report(args: &[String]) -> Result<String, String> {
+    // Diagnostic: how much of each tool's input list the transcribed
+    // panel actually fills. Explicit table first, positional fallback
+    // second, exactly as `show_runner` does it.
+    let mut out = String::new();
+    let mut full = 0usize;
+    let mut partial = 0usize;
+    let mut none = 0usize;
+    let verbose = args.first().map(|s| s == "-v").unwrap_or(false);
+    for t in all_tools().iter() {
+        let Some(spec) = panels::panel_for(t.name) else {
+            continue;
+        };
+        let st = panels::PanelState::new();
+        let mut fields: Vec<(FieldDef, FieldValue)> = t
+            .fields
+            .iter()
+            .map(|f| {
+                let v = match f.kind {
+                    FieldKind::Check => FieldValue::Bool(false),
+                    _ => FieldValue::Text(String::new()),
                 };
-                let st = panels::PanelState::new();
-                let mut fields: Vec<(FieldDef, FieldValue)> = t
-                    .fields
-                    .iter()
-                    .map(|f| {
-                        let v = match f.kind {
-                            FieldKind::Check => FieldValue::Bool(false),
-                            _ => FieldValue::Text(String::new()),
-                        };
-                        (f.clone(), v)
-                    })
-                    .collect();
-                let covered = apply_panel_bindings(t.name, &st, &mut fields);
-                let total = fields.len();
-                match covered.len() {
-                    0 if total > 0 => none += 1,
-                    n if n >= total => full += 1,
-                    _ => partial += 1,
-                }
-                if verbose {
-                    out.push_str(&format!("== {} ==\n", t.name));
-                    for (id, label) in panels::text_items(&spec) {
-                        out.push_str(&format!("   panel  {:<6} {}\n", id, label));
-                    }
-                    for (ix, f) in t.fields.iter().enumerate() {
-                        let fk = match f.kind {
-                            FieldKind::Check => "bool",
-                            FieldKind::Dir => "dir",
-                            FieldKind::File(_) => "file",
-                            FieldKind::Save(_) => "save",
-                            FieldKind::Combo(_) => "combo",
-                            FieldKind::Entry => "text",
-                        };
-                        let mark = if covered.contains(&ix) { "  " } else { "!!" };
-                        out.push_str(&format!("   run {mark} {:<6} {}\n", fk, f.label));
-                    }
-                }
-                if verbose || covered.len() < total {
-                    out.push_str(&format!(
-                        "{:<26} {}/{} bound{}\n",
-                        t.name,
-                        covered.len(),
-                        total,
-                        if covered.is_empty() { "  <- manual" } else { "" }
-                    ));
-                }
+                (f.clone(), v)
+            })
+            .collect();
+        let covered = apply_panel_bindings(t.name, &st, &mut fields);
+        let total = fields.len();
+        match covered.len() {
+            0 if total > 0 => none += 1,
+            n if n >= total => full += 1,
+            _ => partial += 1,
+        }
+        if verbose {
+            out.push_str(&format!("== {} ==\n", t.name));
+            for (id, label) in panels::text_items(&spec) {
+                out.push_str(&format!("   panel  {:<6} {}\n", id, label));
             }
+            for (ix, f) in t.fields.iter().enumerate() {
+                let fk = match f.kind {
+                    FieldKind::Check => "bool",
+                    FieldKind::Dir => "dir",
+                    FieldKind::File(_) => "file",
+                    FieldKind::Save(_) => "save",
+                    FieldKind::Combo(_) => "combo",
+                    FieldKind::Entry => "text",
+                };
+                let mark = if covered.contains(&ix) { "  " } else { "!!" };
+                out.push_str(&format!("   run {mark} {:<6} {}\n", fk, f.label));
+            }
+        }
+        if verbose || covered.len() < total {
             out.push_str(&format!(
-                "full={} partial={} none={}",
-                full, partial, none
+                "{:<26} {}/{} bound{}\n",
+                t.name,
+                covered.len(),
+                total,
+                if covered.is_empty() { "  <- manual" } else { "" }
             ));
-            Ok(out)
         }
-        "sfo_print" => {
-            let path = args.first().ok_or("Missing SFO path")?;
-            ps3lib::sfo_print(Path::new(path)).map_err(err)
-        }
-        "sfo_edit" => {
-            let path = args.first().ok_or("Missing SFO path")?;
-            let key = args.get(1).ok_or("Missing key")?;
-            let value = args.get(2).ok_or("Missing value")?;
-            ps3lib::sfo_edit(Path::new(path), key, value).map_err(err)
-        }
-        "sfb_parse" => {
-            let path = args.first().ok_or("Missing PS3_DISC.SFB path")?;
-            ps3lib::sfb_parse(Path::new(path)).map_err(err)
-        }
-        "sfb_edit" => {
-            let path = args.first().ok_or("Missing PS3_DISC.SFB path")?;
-            let title = args.get(1).map(|s| s.as_str()).unwrap_or("");
-            let hybrid = args.get(2).map(|s| s.as_str()).unwrap_or("");
-            let version = args.get(3).map(|s| s.as_str()).unwrap_or("");
-            ps3lib::sfb_edit(Path::new(path), title, hybrid, version, Some(progress)).map_err(err)
-        }
-        "pkg_info" => {
-            let path = args.first().ok_or("Missing PKG path")?;
-            ps3lib::pkg_info(Path::new(path)).map_err(err)
-        }
-        "pkg_view" => {
-            let path = args.first().ok_or("Missing PKG path")?;
-            ps3lib::pkg_view(Path::new(path), Some(progress)).map_err(err)
-        }
-        "pkg_extract" => {
-            let path = args.first().ok_or("Missing PKG path")?;
-            let out_dir = args.get(1).filter(|s| !s.is_empty()).map(|s| PathBuf::from(s));
-            let (cid, files) = ps3lib::pkg_extract(
-                Path::new(path),
-                out_dir.as_deref(),
-                Some(progress),
-            ).map_err(err)?;
-            Ok(format!("Content ID: {}\nFiles extracted: {}", cid, files.len()))
-        }
-        "rap_to_klic" => {
-            let path = args.first().ok_or("Missing RAP path")?;
-            let d = std::fs::read(path).map_err(err)?;
-            let key = psnlib::rap_to_klic_raw(&d).map_err(err)?;
-            let hex: String = key.iter().map(|b| format!("{:02X}", b)).collect();
-            if let Some(out) = args.get(1).filter(|s| !s.is_empty()) {
-                std::fs::write(out, key).map_err(err)?;
-                Ok(format!("{} -> {}  klic={}", path, out, hex))
+    }
+    out.push_str(&format!(
+        "full={} partial={} none={}",
+        full, partial, none
+    ));
+    Ok(out)
+}
+
+fn native_sfo_editor_selftest(args: &[String]) -> Result<String, String> {
+use std::path::Path;
+    let path = args.first().ok_or("Missing SFO path")?.to_string();
+    if !Path::new(&path).is_file() {
+        return Err(format!("SFO not found: {path}"));
+    }
+    let mut st = panels::PanelState::new();
+    st.set_text("sfo_path", &path);
+    let loaded = panels::sfo_load(&mut st).map_err(|e| e)?;
+    let saved = panels::sfo_save(&mut st).map_err(|e| e)?;
+    Ok(format!("{}\n{}", loaded, saved))
+}
+
+fn native_lastgame_customizer(args: &[String], progress: &dyn Fn(u32, &str)) -> Result<String, String> {
+let err = |e: std::io::Error| e.to_string();
+use std::path::Path;
+    let folder = args.first().ok_or("Missing lastGAME folder")?;
+    let self_path = args.get(1).map(|s| s.as_str()).unwrap_or("");
+    let game_path = args.get(2).map(|s| s.as_str()).unwrap_or("");
+    let title_id = args.get(3).map(|s| s.as_str()).unwrap_or("");
+    let package_title_id = args.get(4).map(|s| s.as_str()).unwrap_or("");
+    let title = args.get(5).map(|s| s.as_str()).unwrap_or("");
+    // Combos carry their label: "1=PS3 GAME", "/dev_usb000", "(keep)".
+    let item_type: u32 = args.get(6)
+        .map(|s| s.trim().chars().next().and_then(|c| c.to_digit(10)).unwrap_or(1))
+        .unwrap_or(1);
+    let device_index: u32 = args.get(7)
+        .map(|s| {
+            if let Some(i) = s.find("usb") {
+                s[i + 3..].chars().take_while(|c| c.is_ascii_digit())
+                    .collect::<String>().parse().unwrap_or(0)
             } else {
-                Ok(hex)
+                s.trim().parse().unwrap_or(0)
             }
+        })
+        .unwrap_or(0);
+    let boot_mode: u32 = match args.get(8).map(|s| s.trim().to_ascii_lowercase()) {
+        Some(ref v) if v == "on" => 1,
+        _ => 0,
+    };
+    let icon0 = args.get(9).map(|s| s.trim()).filter(|s| !s.is_empty()).map(Path::new);
+    let pic1 = args.get(10).map(|s| s.trim()).filter(|s| !s.is_empty()).map(Path::new);
+    let pkg_out = args.get(11).map(|s| s.trim()).filter(|s| !s.is_empty()).map(Path::new);
+    let add_mode = matches!(args.get(12).map(|s| s.trim().to_ascii_lowercase()),
+                            Some(ref v) if v == "on" || v == "yes");
+    let conf = ps3lib::LastGameConf {
+        self_path,
+        game_path,
+        title_id,
+        package_title_id,
+        title,
+        item_type,
+        device_index,
+        boot_mode,
+        add_mode,
+    };
+    ps3lib::lastgame_customizer(Path::new(folder), &conf, icon0, pic1, pkg_out, Some(progress))
+        .map_err(err)
+}
+
+fn native_ps3game_settings(args: &[String], progress: &dyn Fn(u32, &str)) -> Result<String, String> {
+let err = |e: std::io::Error| e.to_string();
+use std::path::Path;
+    let root = args.first().ok_or("Missing games folder")?;
+    let bits = [
+        ps3lib::PS3GAME_DIRECT_BOOT,
+        ps3lib::PS3GAME_BD_MIRROR,
+        ps3lib::PS3GAME_USB_PATCH,
+        ps3lib::PS3GAME_FAVORITE,
+        ps3lib::PS3GAME_EXT_DATA,
+        ps3lib::PS3GAME_IS_PS3,
+        ps3lib::PS3GAME_IS_LOCKED,
+        ps3lib::PS3GAME_IS_PROTECTED,
+    ];
+    let mut edits: Vec<(u32, Option<bool>)> = Vec::new();
+    for (i, bit) in bits.iter().enumerate() {
+        match args.get(i + 1).map(|s| s.trim().to_ascii_lowercase()) {
+            Some(ref v) if v == "on" => edits.push((*bit, Some(true))),
+            Some(ref v) if v == "off" => edits.push((*bit, Some(false))),
+            _ => {}
         }
-        "pkg_contentid" => {
-            let path = args.first().ok_or("Missing PKG path")?;
-            let new_id = args.get(1).filter(|s| !s.is_empty()).map(|s| s.as_str());
-            ps3lib::pkg_contentid(Path::new(path), new_id).map_err(err)
-        }
+    }
+    ps3lib::ps3game_settings(Path::new(root), &edits, Some(progress)).map_err(err)
+}
+
+fn native_ps3rip(args: &[String], progress: &dyn Fn(u32, &str)) -> Result<String, String> {
+let err = |e: std::io::Error| e.to_string();
+use std::path::Path;
+    let dir = args.first().ok_or("Missing backup folder")?;
+    let list = args.get(1).map(|s| s.trim()).unwrap_or("");
+    // The first combo option is the safe one, so only the explicit
+    // delete choice turns the walk into a walk that removes files.
+    let simulate = !args
+        .get(2)
+        .map(|s| s.to_ascii_lowercase().starts_with("delete"))
+        .unwrap_or(false);
+    let drop_pup = !args
+        .get(3)
+        .map(|s| s.eq_ignore_ascii_case("no"))
+        .unwrap_or(false);
+    let text = if list.is_empty() {
+        assoc::rip_patterns()
+    } else {
+        std::fs::read_to_string(list).map_err(|e| format!("{}: {}", list, e))?
+    };
+    ps3lib::ps3rip(Path::new(dir), &text, simulate, drop_pup, Some(progress))
+        .map_err(err)
+}
+
+fn native_launch_exe(func: &str, args: &[String], progress: &dyn Fn(u32, &str)) -> Result<String, String> {
+    let exe_rel = &func[4..];
+    let exe_path = get_tools_dir().join(exe_rel);
+    if !exe_path.exists() {
+        return Err(format!("Tool not found: {}", exe_path.display()));
+    }
+    progress(0, &format!("Launching {}...", exe_rel));
+    let mut cmd = std::process::Command::new(&exe_path);
+    cmd.current_dir(exe_path.parent().unwrap_or(std::path::Path::new(".")));
+    for a in args {
+        if !a.is_empty() { cmd.arg(a); }
+    }
+    let result = cmd.output().map_err(|e| format!("Failed to run: {}", e))?;
+    let stdout = String::from_utf8_lossy(&result.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&result.stderr).to_string();
+    progress(100, "Done");
+    if result.status.success() {
+        Ok(if stdout.is_empty() { format!("{} launched", exe_rel) } else { stdout })
+    } else {
+        Err(format!("Exit {}\n{}{}", result.status, stdout, stderr))
+    }
+}
+
+fn native_launch_gui(func: &str, progress: &dyn Fn(u32, &str)) -> Result<String, String> {
+    let exe_rel = &func[4..];
+    let exe_path = get_tools_dir().join(exe_rel);
+    if !exe_path.exists() {
+        return Err(format!("Tool not found: {}", exe_path.display()));
+    }
+    progress(0, &format!("Opening {}...", exe_rel));
+    std::process::Command::new(&exe_path)
+        .current_dir(exe_path.parent().unwrap_or(std::path::Path::new(".")))
+        .spawn()
+        .map_err(|e| format!("Failed to launch: {}", e))?;
+    progress(100, "Launched");
+    Ok(format!("Opened {}", exe_rel))
+}
+
+fn native_eboot_tools(func: &str, args: &[String], progress: &dyn Fn(u32, &str)) -> Result<String, String> {
+    let err = |e: std::io::Error| e.to_string();
+    use std::path::Path;
+    match func {
         "make_fself" => {
             let input = args.first().ok_or("Missing input ELF")?;
             let output = args.get(1).ok_or("Missing output SELF path")?;
@@ -1198,6 +1348,179 @@ fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn F
             let replace = args.get(3).ok_or("Missing replace text")?;
             ps3lib::eboot_string_patch(Path::new(input), Path::new(output), find, replace,
                                        Some(progress)).map_err(err)
+        }
+        "get_symbols" => {
+            let path = args.first().ok_or("Missing ELF/SELF path")?;
+            ps3lib::get_symbols(Path::new(path)).map_err(err)
+        }
+        "get_console_id" => {
+            let path = args.first().ok_or("Missing flash dump path")?;
+            ps3lib::get_console_id(Path::new(path)).map_err(err)
+        }
+        "edat_decrypt" => {
+            let input = args.first().ok_or("Missing input EDAT")?;
+            let output = args.get(1).ok_or("Missing output path")?;
+            let klic = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            ps3lib::edat_decrypt(Path::new(input), Path::new(output), klic, Some(progress)).map_err(err)
+        }
+        "edat_inspect" => {
+            let path = args.first().ok_or("Missing EDAT/SDAT path")?;
+            ps3lib::edat_inspect(Path::new(path)).map_err(err)
+        }
+        "edat_klic_list" => {
+            let root = args.first().ok_or("Missing folder or EDAT path")?;
+            ps3lib::edat_klic_list(Path::new(root), Some(progress)).map_err(err)
+        }
+        "edat_license" => {
+            let cid = args.first().map(|s| s.as_str()).unwrap_or("");
+            let out = args.get(1).map(|s| s.as_str()).filter(|s| !s.trim().is_empty()).map(Path::new);
+            ps3lib::edat_license(cid, out, Some(progress)).map_err(err)
+        }
+        "klic_brute" => {
+            let input = args.first().ok_or("Missing SELF or EDAT file")?;
+            let keys = args.get(1).map(|s| s.as_str()).filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| assoc::keys_path());
+            let wl = args.get(2).map(|s| s.as_str()).filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
+            let sig = args.get(3).map(|s| s.as_str()).filter(|s| !s.is_empty());
+            ps3lib::klic_brute(Path::new(input), &keys, wl.as_deref(), sig, ps3lib::BruteKind::Auto, Some(progress)).map_err(err)
+        }
+        "edat_brute" => {
+            let input = args.first().ok_or("Missing EDAT/SDAT file")?;
+            let wl = args.get(1).map(|s| s.as_str()).filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
+            let sig = args.get(2).map(|s| s.as_str()).filter(|s| !s.is_empty());
+            let keys = assoc::keys_path();
+            ps3lib::klic_brute(Path::new(input), &keys, wl.as_deref(), sig, ps3lib::BruteKind::Edat, Some(progress)).map_err(err)
+        }
+        "eboot_brute" => {
+            let input = args.first().ok_or("Missing EBOOT/SELF file")?;
+            let keys = args.get(1).map(|s| s.as_str()).filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| assoc::keys_path());
+            let wl = args.get(2).map(|s| s.as_str()).filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
+            ps3lib::klic_brute(Path::new(input), &keys, wl.as_deref(), None, ps3lib::BruteKind::Eboot, Some(progress)).map_err(err)
+        }
+        "self_decrypt" => {
+            let input = args.first().ok_or("Missing input SELF")?;
+            let output = args.get(1).ok_or("Missing output ELF path")?;
+            let keys = args.get(2).map(|s| s.as_str()).filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| assoc::keys_path());
+            let klic = args.get(3).map(|s| s.as_str()).unwrap_or("");
+            ps3lib::self_decrypt(Path::new(input), Path::new(output), &keys, klic, Some(progress)).map_err(err)
+        }
+        "np_free_resign" => {
+            let input = args.first().ok_or("Missing input SELF")?;
+            let output = args.get(1).ok_or("Missing output SELF")?;
+            let klic = args.get(2).map(|s| s.trim()).unwrap_or("");
+            let cid = args.get(3).map(|s| s.trim()).unwrap_or("");
+            let keys = assoc::keys_path();
+            psnlib::resign_np_free(Path::new(input), Path::new(output), &keys,
+                                   klic, cid, Some(progress)).map_err(err)
+        }
+        "pfd_resign" => {
+            let dir = args.first().ok_or("Missing save directory")?;
+            let mode = args.get(1).map(|s| s.trim()).unwrap_or("Check only");
+            let sfi = ps3lib::pfd_parse_sfi(args.get(2).map(|s| s.as_str()).unwrap_or(""));
+            let keys = ps3lib::PfdKeys::default()
+                .with_console_id(args.get(3).map(|s| s.as_str()).unwrap_or(""));
+            let dir_path = Path::new(dir);
+            if mode.eq_ignore_ascii_case("Re-sign") {
+                ps3lib::pfd_resign(dir_path, &keys, &sfi, Some(progress)).map_err(err)
+            } else {
+                ps3lib::pfd_check(dir_path, &keys, &sfi).map_err(err)
+            }
+        }
+        "ps1_memcard" => {
+            let path = args.first().ok_or("Missing memory card file")?;
+            ps3lib::ps1_memcard(Path::new(path)).map_err(err)
+        }
+        "ps2classic_crypt" => {
+            let mode = args.first().ok_or("Missing mode")?.as_str();
+            let target = args.get(1).ok_or("Missing target")?;
+            let klic = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let input = args.get(3).ok_or("Missing input file")?;
+            // Blank output derives from the input, which is what the original
+            // GUI does unless "Ask where to save the output file" is ticked.
+            let derived;
+            let output = match args.get(4).map(|s| s.trim()) {
+                Some(s) if !s.is_empty() => s,
+                _ => {
+                    let p = Path::new(input);
+                    let ext = match mode {
+                        "d" | "vd" | "decrypt" => "iso",
+                        _ => "ps2",
+                    };
+                    derived = p.with_extension(ext);
+                    derived.to_str().ok_or("Input path is not valid UTF-8")?
+                }
+            };
+            let cid = args.get(5).map(|s| s.as_str()).unwrap_or("");
+            ps3lib::ps2classic_crypt(mode, target, klic, Path::new(input), Path::new(output), cid, Some(progress)).map_err(err)
+        }
+        _ => Err(format!("Unknown function: {}", func)),
+    }
+}
+
+fn native_pkg_tools(func: &str, args: &[String], progress: &dyn Fn(u32, &str)) -> Result<String, String> {
+    let err = |e: std::io::Error| e.to_string();
+    use std::path::Path;
+    match func {
+        "sfo_print" => {
+            let path = args.first().ok_or("Missing SFO path")?;
+            ps3lib::sfo_print(Path::new(path)).map_err(err)
+        }
+        "sfo_edit" => {
+            let path = args.first().ok_or("Missing SFO path")?;
+            let key = args.get(1).ok_or("Missing key")?;
+            let value = args.get(2).ok_or("Missing value")?;
+            ps3lib::sfo_edit(Path::new(path), key, value).map_err(err)
+        }
+        "sfb_parse" => {
+            let path = args.first().ok_or("Missing PS3_DISC.SFB path")?;
+            ps3lib::sfb_parse(Path::new(path)).map_err(err)
+        }
+        "sfb_edit" => {
+            let path = args.first().ok_or("Missing PS3_DISC.SFB path")?;
+            let title = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let hybrid = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let version = args.get(3).map(|s| s.as_str()).unwrap_or("");
+            ps3lib::sfb_edit(Path::new(path), title, hybrid, version, Some(progress)).map_err(err)
+        }
+        "pkg_info" => {
+            let path = args.first().ok_or("Missing PKG path")?;
+            ps3lib::pkg_info(Path::new(path)).map_err(err)
+        }
+        "pkg_view" => {
+            let path = args.first().ok_or("Missing PKG path")?;
+            ps3lib::pkg_view(Path::new(path), Some(progress)).map_err(err)
+        }
+        "pkg_extract" => {
+            let path = args.first().ok_or("Missing PKG path")?;
+            let out_dir = args.get(1).filter(|s| !s.is_empty()).map(|s| PathBuf::from(s));
+            let (cid, files) = ps3lib::pkg_extract(
+                Path::new(path),
+                out_dir.as_deref(),
+                Some(progress),
+            ).map_err(err)?;
+            Ok(format!("Content ID: {}\nFiles extracted: {}", cid, files.len()))
+        }
+        "rap_to_klic" => {
+            let path = args.first().ok_or("Missing RAP path")?;
+            let d = std::fs::read(path).map_err(err)?;
+            let key = psnlib::rap_to_klic_raw(&d).map_err(err)?;
+            let hex: String = key.iter().map(|b| format!("{:02X}", b)).collect();
+            if let Some(out) = args.get(1).filter(|s| !s.is_empty()) {
+                std::fs::write(out, key).map_err(err)?;
+                Ok(format!("{} -> {}  klic={}", path, out, hex))
+            } else {
+                Ok(hex)
+            }
+        }
+        "pkg_contentid" => {
+            let path = args.first().ok_or("Missing PKG path")?;
+            let new_id = args.get(1).filter(|s| !s.is_empty()).map(|s| s.as_str());
+            ps3lib::pkg_contentid(Path::new(path), new_id).map_err(err)
         }
         "file_split" => {
             let path = args.first().ok_or("Missing file path")?;
@@ -1296,18 +1619,68 @@ fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn F
             let path = args.first().ok_or("Missing PUP path")?;
             ps3lib::pup_view(Path::new(path)).map_err(err)
         }
-        "get_symbols" => {
-            let path = args.first().ok_or("Missing ELF/SELF path")?;
-            ps3lib::get_symbols(Path::new(path)).map_err(err)
-        }
-        "get_console_id" => {
-            let path = args.first().ok_or("Missing flash dump path")?;
-            ps3lib::get_console_id(Path::new(path)).map_err(err)
-        }
         "registry_read" => {
             let path = args.first().ok_or("Missing registry file path")?;
             ps3lib::registry_read(Path::new(path)).map_err(err)
         }
+        "rif_to_rap" => {
+            let rif = args.first().ok_or("Missing RIF file")?;
+            let rif_path = Path::new(rif);
+            // The output field is a Save dialog, so it arrives empty when the
+            // user wants the RAP beside the RIF - which is what the original does.
+            let out = args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()).map(PathBuf::from);
+            // act.dat and the RIF share a folder on every console layout.
+            let exdata = args.get(2).map(|s| s.trim()).filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| rif_path.parent().map(|p| p.to_path_buf()))
+                .ok_or("RIF has no parent folder - give an Exdata folder")?;
+            psnlib::rif_to_rap_file(rif_path, out.as_deref(), &exdata).map_err(err)
+        }
+        "rap_to_klic_file" => {
+            let path = args.first().ok_or("Missing RAP path")?;
+            let p = Path::new(path);
+            // A folder means the bulk helper: one .klic written beside each RAP.
+            if p.is_dir() {
+                return psnlib::rap_dir_to_klic(p).map_err(err);
+            }
+            let d = std::fs::read(p).map_err(err)?;
+            let key = psnlib::rap_to_klic_raw(&d).map_err(err)?;
+            let hex: String = key.iter().map(|b| format!("{:02X}", b)).collect();
+            match args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                Some(out) => {
+                    std::fs::write(out, key).map_err(err)?;
+                    Ok(format!("{} -> {}\n  klic {}\n", p.display(), out, hex))
+                }
+                None => Ok(format!("{}  klic {}\n", p.display(), hex)),
+            }
+        }
+        "iso_build" => {
+            let root = args.first().ok_or("Missing game folder")?;
+            let root_path = Path::new(root);
+            let out = match args.get(1).filter(|s| !s.trim().is_empty()) {
+                Some(o) => PathBuf::from(o),
+                None => {
+                    let stem = root_path.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("PS3_GAME");
+                    PathBuf::from(format!("{}.iso", stem))
+                }
+            };
+            let vol = args.get(2).map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or("PS3VOLUME");
+            ps3lib::iso_build(root_path, &out, vol, Some(progress)).map_err(err)
+        }
+        "pkg_finalize" => {
+            let path = args.first().ok_or("Missing PKG path")?;
+            ps3lib::pkg_finalize(Path::new(path), Some(progress)).map_err(err)
+        }
+        _ => Err(format!("Unknown function: {}", func)),
+    }
+}
+
+fn native_net_tools(func: &str, args: &[String], progress: &dyn Fn(u32, &str)) -> Result<String, String> {
+    let err = |e: std::io::Error| e.to_string();
+    use std::path::Path;
+    match func {
         "ftp_client_op" => {
             let ip = args.first().ok_or("Missing PS3 IP")?;
             let port = args.get(1).map(|s| s.as_str()).unwrap_or("21");
@@ -1363,6 +1736,46 @@ fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn F
             let path = args.first().ok_or("Missing cheat file path")?;
             ps3lib::cheat_read(Path::new(path)).map_err(err)
         }
+        "cover_upload" => {
+            let ip = args.first().ok_or("Missing PS3 IP")?;
+            let image = args.get(1).ok_or("Missing image path")?;
+            let title_id = args.get(2).ok_or("Missing title ID")?;
+            ps3lib::cover_upload(ip, image, title_id, Some(progress)).map_err(err)
+        }
+        "mmtm_install" => {
+            let theme = args.first().ok_or("Missing theme path")?;
+            let ip = args.get(1).ok_or("Missing PS3 IP")?;
+            ps3lib::mmtm_install(theme, ip, Some(progress)).map_err(err)
+        }
+        "dex_mount" => {
+            let ip = args.first().ok_or("Missing PS3 IP")?;
+            let path = args.get(1).ok_or("Missing game path")?;
+            ps3lib::dex_mount(ip, path).map_err(err)
+        }
+        "bdemu_read" => {
+            let path = args.first().ok_or("Missing partition file")?;
+            ps3lib::bdemu_read(Path::new(path)).map_err(err)
+        }
+        "games_database" => {
+            let search = args.first().ok_or("Missing search query")?;
+            ps3lib::games_database(search).map_err(err)
+        }
+        "game_updates" => {
+            let title_id = args.first().ok_or("Missing title ID")?;
+            ps3lib::game_updates(title_id).map_err(err)
+        }
+        "game_integrity" => {
+            let dir = args.first().ok_or("Missing game dir")?;
+            ps3lib::game_integrity(Path::new(dir), Some(progress)).map_err(err)
+        }
+        _ => Err(format!("Unknown function: {}", func)),
+    }
+}
+
+fn native_save_media_tools(func: &str, args: &[String], progress: &dyn Fn(u32, &str)) -> Result<String, String> {
+    let err = |e: std::io::Error| e.to_string();
+    use std::path::Path;
+    match func {
         "bruteforce_save" => {
             let dir = args.first().ok_or("Missing save dir")?;
             let mode = args.get(1).map(|s| s.as_str()).unwrap_or("");
@@ -1410,86 +1823,6 @@ fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn F
             let sfi = args.get(4).map(|s| s.as_str()).unwrap_or("");
             ps3lib::bsd_unlock(Path::new(dir), mode, value, conf, sfi, Some(&progress)).map_err(err)
         }
-        "rif_to_rap" => {
-            let rif = args.first().ok_or("Missing RIF file")?;
-            let rif_path = Path::new(rif);
-            // The output field is a Save dialog, so it arrives empty when the
-            // user wants the RAP beside the RIF - which is what the original does.
-            let out = args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()).map(PathBuf::from);
-            // act.dat and the RIF share a folder on every console layout.
-            let exdata = args.get(2).map(|s| s.trim()).filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| rif_path.parent().map(|p| p.to_path_buf()))
-                .ok_or("RIF has no parent folder - give an Exdata folder")?;
-            psnlib::rif_to_rap_file(rif_path, out.as_deref(), &exdata).map_err(err)
-        }
-        "rap_to_klic_file" => {
-            let path = args.first().ok_or("Missing RAP path")?;
-            let p = Path::new(path);
-            // A folder means the bulk helper: one .klic written beside each RAP.
-            if p.is_dir() {
-                return psnlib::rap_dir_to_klic(p).map_err(err);
-            }
-            let d = std::fs::read(p).map_err(err)?;
-            let key = psnlib::rap_to_klic_raw(&d).map_err(err)?;
-            let hex: String = key.iter().map(|b| format!("{:02X}", b)).collect();
-            match args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                Some(out) => {
-                    std::fs::write(out, key).map_err(err)?;
-                    Ok(format!("{} -> {}\n  klic {}\n", p.display(), out, hex))
-                }
-                None => Ok(format!("{}  klic {}\n", p.display(), hex)),
-            }
-        }
-        "np_free_resign" => {
-            let input = args.first().ok_or("Missing input SELF")?;
-            let output = args.get(1).ok_or("Missing output SELF")?;
-            let klic = args.get(2).map(|s| s.trim()).unwrap_or("");
-            let cid = args.get(3).map(|s| s.trim()).unwrap_or("");
-            let keys = assoc::keys_path();
-            psnlib::resign_np_free(Path::new(input), Path::new(output), &keys,
-                                   klic, cid, Some(progress)).map_err(err)
-        }
-        "pfd_resign" => {
-            let dir = args.first().ok_or("Missing save directory")?;
-            let mode = args.get(1).map(|s| s.trim()).unwrap_or("Check only");
-            let sfi = ps3lib::pfd_parse_sfi(args.get(2).map(|s| s.as_str()).unwrap_or(""));
-            let keys = ps3lib::PfdKeys::default()
-                .with_console_id(args.get(3).map(|s| s.as_str()).unwrap_or(""));
-            let dir_path = Path::new(dir);
-            if mode.eq_ignore_ascii_case("Re-sign") {
-                ps3lib::pfd_resign(dir_path, &keys, &sfi, Some(progress)).map_err(err)
-            } else {
-                ps3lib::pfd_check(dir_path, &keys, &sfi).map_err(err)
-            }
-        }
-        "ps1_memcard" => {
-            let path = args.first().ok_or("Missing memory card file")?;
-            ps3lib::ps1_memcard(Path::new(path)).map_err(err)
-        }
-        "ps2classic_crypt" => {
-            let mode = args.first().ok_or("Missing mode")?.as_str();
-            let target = args.get(1).ok_or("Missing target")?;
-            let klic = args.get(2).map(|s| s.as_str()).unwrap_or("");
-            let input = args.get(3).ok_or("Missing input file")?;
-            // Blank output derives from the input, which is what the original
-            // GUI does unless "Ask where to save the output file" is ticked.
-            let derived;
-            let output = match args.get(4).map(|s| s.trim()) {
-                Some(s) if !s.is_empty() => s,
-                _ => {
-                    let p = Path::new(input);
-                    let ext = match mode {
-                        "d" | "vd" | "decrypt" => "iso",
-                        _ => "ps2",
-                    };
-                    derived = p.with_extension(ext);
-                    derived.to_str().ok_or("Input path is not valid UTF-8")?
-                }
-            };
-            let cid = args.get(5).map(|s| s.as_str()).unwrap_or("");
-            ps3lib::ps2classic_crypt(mode, target, klic, Path::new(input), Path::new(output), cid, Some(progress)).map_err(err)
-        }
         "retroxmb_create" => {
             let game = args.first().ok_or("Missing game name")?;
             let title_id = args.get(1).ok_or("Missing title ID")?;
@@ -1519,248 +1852,11 @@ fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn F
             let output = args.get(2).ok_or("Missing output file")?;
             ps3lib::xmb_xml_gen(title, title_id, Path::new(output)).map_err(err)
         }
-        "cover_upload" => {
-            let ip = args.first().ok_or("Missing PS3 IP")?;
-            let image = args.get(1).ok_or("Missing image path")?;
-            let title_id = args.get(2).ok_or("Missing title ID")?;
-            ps3lib::cover_upload(ip, image, title_id, Some(progress)).map_err(err)
-        }
-        "mmtm_install" => {
-            let theme = args.first().ok_or("Missing theme path")?;
-            let ip = args.get(1).ok_or("Missing PS3 IP")?;
-            ps3lib::mmtm_install(theme, ip, Some(progress)).map_err(err)
-        }
-        "dex_mount" => {
-            let ip = args.first().ok_or("Missing PS3 IP")?;
-            let path = args.get(1).ok_or("Missing game path")?;
-            ps3lib::dex_mount(ip, path).map_err(err)
-        }
-        "bdemu_read" => {
-            let path = args.first().ok_or("Missing partition file")?;
-            ps3lib::bdemu_read(Path::new(path)).map_err(err)
-        }
-        "games_database" => {
-            let search = args.first().ok_or("Missing search query")?;
-            ps3lib::games_database(search).map_err(err)
-        }
-        "game_updates" => {
-            let title_id = args.first().ok_or("Missing title ID")?;
-            ps3lib::game_updates(title_id).map_err(err)
-        }
-        "game_integrity" => {
-            let dir = args.first().ok_or("Missing game dir")?;
-            ps3lib::game_integrity(Path::new(dir), Some(progress)).map_err(err)
-        }
-        "edat_decrypt" => {
-            let input = args.first().ok_or("Missing input EDAT")?;
-            let output = args.get(1).ok_or("Missing output path")?;
-            let klic = args.get(2).map(|s| s.as_str()).unwrap_or("");
-            ps3lib::edat_decrypt(Path::new(input), Path::new(output), klic, Some(progress)).map_err(err)
-        }
         "pbp_pack" => {
             let dir = args.first().ok_or("Missing input folder")?;
             let out = args.get(1).ok_or("Missing output PBP path")?;
             let version = args.get(2).map(|s| s.as_str()).unwrap_or("");
             ps3lib::pbp_pack(Path::new(dir), Path::new(out), version, Some(progress)).map_err(err)
-        }
-        "edat_inspect" => {
-            let path = args.first().ok_or("Missing EDAT/SDAT path")?;
-            ps3lib::edat_inspect(Path::new(path)).map_err(err)
-        }
-        "edat_klic_list" => {
-            let root = args.first().ok_or("Missing folder or EDAT path")?;
-            ps3lib::edat_klic_list(Path::new(root), Some(progress)).map_err(err)
-        }
-        "pkg_finalize" => {
-            let path = args.first().ok_or("Missing PKG path")?;
-            ps3lib::pkg_finalize(Path::new(path), Some(progress)).map_err(err)
-        }
-        "ps3game_settings" => {
-            let root = args.first().ok_or("Missing games folder")?;
-            let bits = [
-                ps3lib::PS3GAME_DIRECT_BOOT,
-                ps3lib::PS3GAME_BD_MIRROR,
-                ps3lib::PS3GAME_USB_PATCH,
-                ps3lib::PS3GAME_FAVORITE,
-                ps3lib::PS3GAME_EXT_DATA,
-                ps3lib::PS3GAME_IS_PS3,
-                ps3lib::PS3GAME_IS_LOCKED,
-                ps3lib::PS3GAME_IS_PROTECTED,
-            ];
-            let mut edits: Vec<(u32, Option<bool>)> = Vec::new();
-            for (i, bit) in bits.iter().enumerate() {
-                match args.get(i + 1).map(|s| s.trim().to_ascii_lowercase()) {
-                    Some(ref v) if v == "on" => edits.push((*bit, Some(true))),
-                    Some(ref v) if v == "off" => edits.push((*bit, Some(false))),
-                    _ => {}
-                }
-            }
-            ps3lib::ps3game_settings(Path::new(root), &edits, Some(progress)).map_err(err)
-        }
-        "sfo_editor_selftest" => {
-            let path = args.first().ok_or("Missing SFO path")?.to_string();
-            if !Path::new(&path).is_file() {
-                return Err(format!("SFO not found: {path}"));
-            }
-            let mut st = panels::PanelState::new();
-            st.set_text("sfo_path", &path);
-            let loaded = panels::sfo_load(&mut st).map_err(|e| e)?;
-            let saved = panels::sfo_save(&mut st).map_err(|e| e)?;
-            Ok(format!("{}\n{}", loaded, saved))
-        }
-        "lastgame_customizer" => {
-            let folder = args.first().ok_or("Missing lastGAME folder")?;
-            let self_path = args.get(1).map(|s| s.as_str()).unwrap_or("");
-            let game_path = args.get(2).map(|s| s.as_str()).unwrap_or("");
-            let title_id = args.get(3).map(|s| s.as_str()).unwrap_or("");
-            let package_title_id = args.get(4).map(|s| s.as_str()).unwrap_or("");
-            let title = args.get(5).map(|s| s.as_str()).unwrap_or("");
-            // Combos carry their label: "1=PS3 GAME", "/dev_usb000", "(keep)".
-            let item_type: u32 = args.get(6)
-                .map(|s| s.trim().chars().next().and_then(|c| c.to_digit(10)).unwrap_or(1))
-                .unwrap_or(1);
-            let device_index: u32 = args.get(7)
-                .map(|s| {
-                    if let Some(i) = s.find("usb") {
-                        s[i + 3..].chars().take_while(|c| c.is_ascii_digit())
-                            .collect::<String>().parse().unwrap_or(0)
-                    } else {
-                        s.trim().parse().unwrap_or(0)
-                    }
-                })
-                .unwrap_or(0);
-            let boot_mode: u32 = match args.get(8).map(|s| s.trim().to_ascii_lowercase()) {
-                Some(ref v) if v == "on" => 1,
-                _ => 0,
-            };
-            let icon0 = args.get(9).map(|s| s.trim()).filter(|s| !s.is_empty()).map(Path::new);
-            let pic1 = args.get(10).map(|s| s.trim()).filter(|s| !s.is_empty()).map(Path::new);
-            let pkg_out = args.get(11).map(|s| s.trim()).filter(|s| !s.is_empty()).map(Path::new);
-            let add_mode = matches!(args.get(12).map(|s| s.trim().to_ascii_lowercase()),
-                                    Some(ref v) if v == "on" || v == "yes");
-            let conf = ps3lib::LastGameConf {
-                self_path,
-                game_path,
-                title_id,
-                package_title_id,
-                title,
-                item_type,
-                device_index,
-                boot_mode,
-                add_mode,
-            };
-            ps3lib::lastgame_customizer(Path::new(folder), &conf, icon0, pic1, pkg_out, Some(progress))
-                .map_err(err)
-        }
-        "edat_license" => {
-            let cid = args.first().map(|s| s.as_str()).unwrap_or("");
-            let out = args.get(1).map(|s| s.as_str()).filter(|s| !s.trim().is_empty()).map(Path::new);
-            ps3lib::edat_license(cid, out, Some(progress)).map_err(err)
-        }
-        "iso_build" => {
-            let root = args.first().ok_or("Missing game folder")?;
-            let root_path = Path::new(root);
-            let out = match args.get(1).filter(|s| !s.trim().is_empty()) {
-                Some(o) => PathBuf::from(o),
-                None => {
-                    let stem = root_path.file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("PS3_GAME");
-                    PathBuf::from(format!("{}.iso", stem))
-                }
-            };
-            let vol = args.get(2).map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or("PS3VOLUME");
-            ps3lib::iso_build(root_path, &out, vol, Some(progress)).map_err(err)
-        }
-        "klic_brute" => {
-            let input = args.first().ok_or("Missing SELF or EDAT file")?;
-            let keys = args.get(1).map(|s| s.as_str()).filter(|s| !s.is_empty())
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| assoc::keys_path());
-            let wl = args.get(2).map(|s| s.as_str()).filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
-            let sig = args.get(3).map(|s| s.as_str()).filter(|s| !s.is_empty());
-            ps3lib::klic_brute(Path::new(input), &keys, wl.as_deref(), sig, ps3lib::BruteKind::Auto, Some(progress)).map_err(err)
-        }
-        "edat_brute" => {
-            let input = args.first().ok_or("Missing EDAT/SDAT file")?;
-            let wl = args.get(1).map(|s| s.as_str()).filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
-            let sig = args.get(2).map(|s| s.as_str()).filter(|s| !s.is_empty());
-            let keys = assoc::keys_path();
-            ps3lib::klic_brute(Path::new(input), &keys, wl.as_deref(), sig, ps3lib::BruteKind::Edat, Some(progress)).map_err(err)
-        }
-        "eboot_brute" => {
-            let input = args.first().ok_or("Missing EBOOT/SELF file")?;
-            let keys = args.get(1).map(|s| s.as_str()).filter(|s| !s.is_empty())
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| assoc::keys_path());
-            let wl = args.get(2).map(|s| s.as_str()).filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
-            ps3lib::klic_brute(Path::new(input), &keys, wl.as_deref(), None, ps3lib::BruteKind::Eboot, Some(progress)).map_err(err)
-        }
-        "self_decrypt" => {
-            let input = args.first().ok_or("Missing input SELF")?;
-            let output = args.get(1).ok_or("Missing output ELF path")?;
-            let keys = args.get(2).map(|s| s.as_str()).filter(|s| !s.is_empty())
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| assoc::keys_path());
-            let klic = args.get(3).map(|s| s.as_str()).unwrap_or("");
-            ps3lib::self_decrypt(Path::new(input), Path::new(output), &keys, klic, Some(progress)).map_err(err)
-        }
-        "ps3rip" => {
-            let dir = args.first().ok_or("Missing backup folder")?;
-            let list = args.get(1).map(|s| s.trim()).unwrap_or("");
-            // The first combo option is the safe one, so only the explicit
-            // delete choice turns the walk into a walk that removes files.
-            let simulate = !args
-                .get(2)
-                .map(|s| s.to_ascii_lowercase().starts_with("delete"))
-                .unwrap_or(false);
-            let drop_pup = !args
-                .get(3)
-                .map(|s| s.eq_ignore_ascii_case("no"))
-                .unwrap_or(false);
-            let text = if list.is_empty() {
-                assoc::rip_patterns()
-            } else {
-                std::fs::read_to_string(list).map_err(|e| format!("{}: {}", list, e))?
-            };
-            ps3lib::ps3rip(Path::new(dir), &text, simulate, drop_pup, Some(progress))
-                .map_err(err)
-        }
-        _ if func.starts_with("exe:") => {
-            let exe_rel = &func[4..];
-            let exe_path = get_tools_dir().join(exe_rel);
-            if !exe_path.exists() {
-                return Err(format!("Tool not found: {}", exe_path.display()));
-            }
-            progress(0, &format!("Launching {}...", exe_rel));
-            let mut cmd = std::process::Command::new(&exe_path);
-            cmd.current_dir(exe_path.parent().unwrap_or(std::path::Path::new(".")));
-            for a in args {
-                if !a.is_empty() { cmd.arg(a); }
-            }
-            let result = cmd.output().map_err(|e| format!("Failed to run: {}", e))?;
-            let stdout = String::from_utf8_lossy(&result.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&result.stderr).to_string();
-            progress(100, "Done");
-            if result.status.success() {
-                Ok(if stdout.is_empty() { format!("{} launched", exe_rel) } else { stdout })
-            } else {
-                Err(format!("Exit {}\n{}{}", result.status, stdout, stderr))
-            }
-        }
-        _ if func.starts_with("gui:") => {
-            let exe_rel = &func[4..];
-            let exe_path = get_tools_dir().join(exe_rel);
-            if !exe_path.exists() {
-                return Err(format!("Tool not found: {}", exe_path.display()));
-            }
-            progress(0, &format!("Opening {}...", exe_rel));
-            std::process::Command::new(&exe_path)
-                .current_dir(exe_path.parent().unwrap_or(std::path::Path::new(".")))
-                .spawn()
-                .map_err(|e| format!("Failed to launch: {}", e))?;
-            progress(100, "Launched");
-            Ok(format!("Opened {}", exe_rel))
         }
         _ => Err(format!("Unknown function: {}", func)),
     }
@@ -2621,6 +2717,23 @@ struct Release {
 /// open the app to do. The build-level detail lives in the work notes.
 const CHANGELOG: &[Release] = &[
     Release {
+        version: "v1.0.4 Beta",
+        lede: "Drop a file and the tool runs. The path lands in the first empty \
+               input and the work starts on release, so a one-file job is one \
+               drag instead of a drag and a click.",
+        groups: &[
+            (
+                "Drag and drop",
+                &[
+                    "Dropping a file or folder onto a tool now fills the first empty input and starts the tool, the same way the Run button would.",
+                    "It is one shot. The drop arms a single run, so a tool that is still working is never re-entered by a stale drop, and a tool that cannot start yet - a missing console key, a second input still empty - reports that in the output box exactly as the button would.",
+                    "Pages whose own buttons do the work keep the old behaviour: the drop fills the box and waits, because Extract, Save and Connect mean different things and a drop cannot say which one it wants.",
+                    "The drop panel says which of the two a page does - a page that runs says the tool runs, so the release is never a surprise.",
+                ],
+            ),
+        ],
+    },
+    Release {
         version: "v1.0.3 Beta",
         lede: "A label is no longer allowed to be cut off. The label column is \
                measured per page now, so the longest one on the save-data tools \
@@ -3263,10 +3376,19 @@ impl App {
                 "Drop a PARAM.SFO to load it".to_string(),
                 "Release to fill SFO file and load".to_string(),
             ),
-            Some(r) => (
-                format!("Drop to fill {}", r.tool_name),
-                "Release to put the path in the first empty input".to_string(),
-            ),
+            Some(r) => {
+                if drop_runs(r) {
+                    (
+                        format!("Drop to run {}", r.tool_name),
+                        "Release to fill the first empty input and start it".to_string(),
+                    )
+                } else {
+                    (
+                        format!("Drop to fill {}", r.tool_name),
+                        "Release to put the path in the first empty input".to_string(),
+                    )
+                }
+            }
             None => (
                 "Drop a file to open it in Eboot Editor".to_string(),
                 "Or open a tool and drop onto its form".to_string(),
@@ -4309,7 +4431,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(PING);
         }
 
-        if self.open_runner.as_ref().map_or(false, |r| *r.running.lock().unwrap()) {
+        if self.open_runner.as_ref().map_or(false, |r| *lock_runner(&r.running, "running")) {
             ctx.request_repaint();
         }
 
@@ -6219,6 +6341,38 @@ fn hex_editor_ui(ui: &mut egui::Ui) {
     let cyan = egui::Color32::from_rgb(34, 211, 238);
     let dim = egui::Color32::from_rgb(148, 163, 184);
 
+    hex_seed_from_env(&mut st);
+
+    hex_file_row(ui, &mut st);
+
+    ui.add_space(4.0);
+
+    hex_nav_row(ui, &mut st, cyan, dim);
+
+    hex_find_row(ui, &mut st, cyan, dim);
+
+    hex_edit_row(ui, &mut st, cyan, dim);
+
+    hex_write_row(ui, &mut st, dim);
+
+    let grid_id = hex_grid_id();
+    hex_keyboard_events(ui, &mut st, grid_id);
+
+    ui.add_space(6.0);
+
+    if st.data.is_empty() {
+        // Nothing loaded: the entire body of the page is empty. The drop target
+        // goes in the middle of that space rather than a line of grey text at
+        // the top, because the middle is where the eye lands and where the file
+        // is about to be let go of.
+        hex_drop_zone(ui, dim);
+        return;
+    }
+
+    hex_grid_view(ui, &mut st, cyan, dim, grid_id);
+}
+
+fn hex_seed_from_env(st: &mut HexState) {
     // Screenshot harness: PS3FOCUSFIND stands in for a Ctrl+F press so the
     // focused Find box can be captured. Set every frame on purpose - the shot
     // is taken several frames in, and focus is a per-frame request.
@@ -6282,7 +6436,9 @@ fn hex_editor_ui(ui: &mut egui::Ui) {
             }
         }
     }
+}
 
+fn hex_file_row(ui: &mut egui::Ui, mut st: &mut HexState) {
     // ── File row ──
     ui.horizontal(|ui| {
         if ui.button("Open...").clicked() {
@@ -6349,9 +6505,9 @@ fn hex_editor_ui(ui: &mut egui::Ui) {
             ui.label(egui::RichText::new("*modified").color(egui::Color32::from_rgb(245, 158, 11)).size(12.0));
         }
     });
+}
 
-    ui.add_space(4.0);
-
+fn hex_nav_row(ui: &mut egui::Ui, mut st: &mut HexState, cyan: egui::Color32, dim: egui::Color32) {
     // ── Navigate / edit row ──
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Goto:").color(dim).size(12.0));
@@ -6456,7 +6612,9 @@ fn hex_editor_ui(ui: &mut egui::Ui) {
             st.show_inspector = insp;
         }
     });
+}
 
+fn hex_find_row(ui: &mut egui::Ui, st: &mut HexState, cyan: egui::Color32, dim: egui::Color32) {
     // ── Find row ──
     // One box, one target type. `Auto` keeps the shorthand: space-separated hex
     // tokens are bytes, anything else is text. Choosing Integer or Float makes
@@ -6703,7 +6861,9 @@ fn hex_editor_ui(ui: &mut egui::Ui) {
             st.hit_i = 0;
         }
     });
+}
 
+fn hex_edit_row(ui: &mut egui::Ui, mut st: &mut HexState, cyan: egui::Color32, dim: egui::Color32) {
     // ── Edit row ──
     // The grid edits byte by byte with the keyboard; this row does what a
     // keyboard cannot: write a typed value as its own shape, repeat bytes
@@ -6833,7 +6993,9 @@ fn hex_editor_ui(ui: &mut egui::Ui) {
             }
         }
     });
+}
 
+fn hex_write_row(ui: &mut egui::Ui, mut st: &mut HexState, dim: egui::Color32) {
     // ── Write row ──
     // A value typed as a shape, not as hex digits. Clicking a row in the
     // inspector arms this box with that row's reading, so the common case is
@@ -6901,14 +7063,15 @@ fn hex_editor_ui(ui: &mut egui::Ui) {
         )
         .on_hover_text("the byte order Write encodes in - shared with Find and the inspector");
     });
+}
 
+fn hex_keyboard_events(ui: &mut egui::Ui, mut st: &mut HexState, grid_id: egui::Id) {
     // ── Keyboard ──
     // The grid owns the keyboard while it has focus, the way a hex editor does:
     // hex digits type into the byte under the cursor, arrows walk, Delete and
     // Backspace remove. Focus is requested when a cell is clicked and is taken
     // away by any text field, so typing in Goto or Find never leaks digits into
     // the buffer.
-    let grid_id = hex_grid_id();
     // A focus target with no size and no paint. egui needs a widget to attach
     // keyboard focus to; the cells request it on click and any text field takes
     // it away, which is exactly the behaviour a hex editor has.
@@ -7086,97 +7249,22 @@ fn hex_editor_ui(ui: &mut egui::Ui) {
             }
         }
     }
+}
 
-    ui.add_space(6.0);
+/// Geometry for one hex-dump row: the same numbers the header and the rows
+/// allocate with, carried together so the two cannot drift apart.
+struct HexGridMetrics {
+    font: egui::FontId,
+    char_w: f32,
+    cell_w: f32,
+    btn_h: f32,
+    off_w: f32,
+    dim_c: egui::Color32,
+    byte_c: egui::Color32,
+    ascii_c: egui::Color32,
+}
 
-    if st.data.is_empty() {
-        // Nothing loaded: the entire body of the page is empty. The drop target
-        // goes in the middle of that space rather than a line of grey text at
-        // the top, because the middle is where the eye lands and where the file
-        // is about to be let go of.
-        hex_drop_zone(ui, dim);
-        return;
-    }
-
-    // ── Grid + inspector ──
-    // Geometry is measured before anything is placed. The dump needs a fixed
-    // width - 16 cells plus the ASCII column - and the inspector gets whatever
-    // is left over, so neither side can starve the other.
-    let font = egui::FontId::monospace(st.zoom);
-    let (char_w, glyph_h) = ui.fonts(|f| (f.glyph_width(&font, '0'), f.row_height(&font)));
-    let cell_w = char_w * 2.0 + 6.0;
-    let btn_h = glyph_h + 2.0;
-    // One row on screen costs `btn_h` plus the vertical item spacing between
-    // rows. `ScrollArea::show_rows` takes the height *without* that gap and
-    // adds `ui.spacing().item_spacing.y` itself before dividing a scroll
-    // offset into rows - so the gap belongs to exactly one of the two numbers.
-    //
-    // It was being counted twice: the stride (23 px) was passed in as the
-    // no-spacing height, so the scroll area believed every row was 26 px. A
-    // request for row R then landed on row R * 23/26 = 0.885 R - the drift that
-    // made a hit at 0x1B16ED show rows from around 0x17E570, and made a hit
-    // near the end of the file look like it had scrolled to the bottom.
-    let row_gap = ui.spacing().item_spacing.y;
-    // Measured stride wins over the nominal one as soon as the grid has drawn
-    // two rows. Until then the estimate is used, and the correction arrives on
-    // the next frame - which is why a scroll request is re-applied until it
-    // lands.
-    let stride = if st.row_pitch > 1.0 { st.row_pitch } else { btn_h + row_gap };
-    // What `show_rows` must be told: the row height with the gap taken back out.
-    let row_h = (stride - row_gap).max(1.0);
-    let off_w = char_w * 8.0;
-    let dim_c = egui::Color32::from_rgb(100, 116, 139);
-    let byte_c = egui::Color32::from_rgb(226, 232, 240);
-    let ascii_c = egui::Color32::from_rgb(148, 163, 184);
-    let total_rows = (st.data.len() + HEX_ROW - 1) / HEX_ROW;
-    let mut jump: Option<(usize, bool)> = None;
-    // Whether the click that set `jump` came from the text column, so the
-    // keyboard can be pointed at the column the reader just touched.
-    let mut from_ascii = false;
-
-    // Everything the dump needs before the inspector takes a share: offset
-    // gutter, 16 byte cells each with its 2 px item spacing, the mid-row gap,
-    // the ASCII column, and the scrollbar gutter. The per-cell spacing is part
-    // of the budget: leaving it out cost the last byte column.
-    //
-    // The ASCII column is in the budget even while the inspector is open. It
-    // was dropped there to save width, but a hex dump without its text column
-    // is a dump you cannot read at a glance - the reader ends up decoding
-    // codepoints in the inspector one byte at a time. The inspector gives up
-    // the width instead, down to a floor where its own key/value table still
-    // fits.
-    let ascii_w = 12.0 + char_w * HEX_ROW as f32;
-    let grid_need = off_w + 6.0 + HEX_ROW as f32 * (cell_w + 2.0) + 6.0 + ascii_w + 40.0;
-    let avail_w = ui.available_width();
-    let insp_w = (avail_w - grid_need).clamp(240.0, 390.0);
-
-    // The inspector is a right-hand pane: it reads the window at the cursor and
-    // costs width the dump wants, so it can be switched off.
-    // The pane takes a computed width, not a remembered one: a stale
-    // PanelState from an earlier session must not decide how much of the dump
-    // survives. Computed so the offset gutter, all sixteen cells and the ASCII
-    // column still fit beside it.
-    if st.show_inspector {
-        egui::SidePanel::right("hex_inspector")
-            .resizable(false)
-            .exact_width(insp_w)
-            .frame(
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(15, 23, 42))
-                    .inner_margin(egui::Margin::same(10))
-                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(30, 41, 59))),
-            )
-            .show_inside(ui, |ui| {
-                hex_inspector_ui(ui, &mut st);
-            });
-    }
-
-    // Clip the dump to the space the pane left. Without this the byte cells
-    // overflow and paint straight over the inspector - the greediest widget
-    // wins, which is not how a split pane should behave.
-    let grid_rect = ui.available_rect_before_wrap();
-    ui.set_clip_rect(grid_rect);
-
+fn hex_grid_header(ui: &mut egui::Ui, font: &egui::FontId, char_w: f32, cell_w: f32, btn_h: f32, off_w: f32, dim_c: egui::Color32) {
     // Header built on the same geometry as the rows, so it can never drift.
     // The offset column is reserved as blank space rather than captioned: an
     // 8-char hex label plus a word would not measure the same width.
@@ -7222,46 +7310,27 @@ fn hex_editor_ui(ui: &mut egui::Ui) {
             dim_c,
         );
     });
+}
 
-    // Leave room for the status line under the grid.
-    let grid_h = (ui.available_height() - 26.0).max(180.0);
-    // Selection is read once per frame: the grid compares every cell against
-    // it, and a range lookup per cell would be needless work.
-    let sel_range = hex_sel(&st);
-    let mut sa = egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .max_height(grid_h);
-    // A find hit or a goto sets a row. The request is re-applied every frame
-    // until the row is actually inside the rendered range, because on the first
-    // frame the scroll area clamps the offset against a content height it has
-    // not measured yet - one shot lands short on a large file.
-    let mut pending_row: Option<usize> = st.scroll_to_row;
-    if let Some(r) = pending_row {
-        let off = hex_scroll_offset(r, stride, total_rows, row_gap, grid_h);
-        sa = sa.vertical_scroll_offset(off);
-    }
-    let mut landed = false;
-    // Measured from the rows this frame: the gap between the first two row tops
-    // in the rendered range. Reading it back means the scroll maths stops
-    // relying on the nominal height being exactly right.
-    let mut measured: Option<f32> = None;
-    let mut prev_top: Option<f32> = None;
-    sa.show_rows(ui, row_h, total_rows, |ui, range| {
-            if let Some(r) = pending_row {
-                if range.contains(&r) {
-                    landed = true;
-                }
-            }
-            ui.spacing_mut().item_spacing.y = row_gap;
-            for r in range {
-                let base = r * HEX_ROW;
-                let top = ui.cursor().min.y;
-                if let Some(p) = prev_top {
-                    if measured.is_none() {
-                        measured = Some(top - p);
-                    }
-                }
-                prev_top = Some(top);
+fn hex_grid_row(
+    ui: &mut egui::Ui,
+    st: &HexState,
+    r: usize,
+    m: &HexGridMetrics,
+    cyan: egui::Color32,
+    sel_range: Option<(usize, usize)>,
+    jump: &mut Option<(usize, bool)>,
+    from_ascii: &mut bool,
+) {
+    let base = r * HEX_ROW;
+    let font = &m.font;
+    let char_w = m.char_w;
+    let cell_w = m.cell_w;
+    let btn_h = m.btn_h;
+    let off_w = m.off_w;
+    let dim_c = m.dim_c;
+    let byte_c = m.byte_c;
+    let ascii_c = m.ascii_c;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     // Every cell in the row - offset gutter, sixteen bytes,
@@ -7337,7 +7406,7 @@ fn hex_editor_ui(ui: &mut egui::Ui) {
                         // Shift+click extends the selection from wherever the
                         // cursor was; a plain click drops it and moves.
                         if resp.clicked() {
-                            jump = Some((idx, ui.input(|i| i.modifiers.shift)));
+                            *jump = Some((idx, ui.input(|i| i.modifiers.shift)));
                         }
                     }
                     ui.add_space(12.0);
@@ -7408,12 +7477,164 @@ fn hex_editor_ui(ui: &mut egui::Ui) {
                             // clicked is how every editor of this shape behaves;
                             // the Hex/Text segments above stay for keyboard-only
                             // readers.
-                            jump = Some((idx, ui.input(|i| i.modifiers.shift)));
-                            from_ascii = true;
+                            *jump = Some((idx, ui.input(|i| i.modifiers.shift)));
+                            *from_ascii = true;
                         }
                     }
                     ui.spacing_mut().item_spacing.x = gap_x;
                 });
+}
+
+fn hex_grid_apply_click(ui: &mut egui::Ui, st: &mut HexState, j: usize, shift: bool, from_ascii: bool, grid_id: egui::Id) {
+    if shift {
+        if st.sel_anchor.is_none() {
+            st.sel_anchor = Some(st.cursor);
+        }
+    } else {
+        st.sel_anchor = None;
+    }
+    st.cursor = j;
+    st.nib_hi = true;
+    // The click names the column, so it also names the mode. Without this a
+    // reader clicks a letter, types, and watches two hex digits replace the
+    // byte instead - technically consistent, but nothing like what they
+    // meant.
+    st.ascii_edit = from_ascii;
+    st.byte_in = format!("{:02X}", st.data[j]);
+    // Clicking a byte hands the keyboard to the grid so typing edits it.
+    ui.memory_mut(|m| m.request_focus(grid_id));
+}
+
+fn hex_grid_view(ui: &mut egui::Ui, mut st: &mut HexState, cyan: egui::Color32, dim: egui::Color32, grid_id: egui::Id) {
+    // ── Grid + inspector ──
+    // Geometry is measured before anything is placed. The dump needs a fixed
+    // width - 16 cells plus the ASCII column - and the inspector gets whatever
+    // is left over, so neither side can starve the other.
+    let font = egui::FontId::monospace(st.zoom);
+    let (char_w, glyph_h) = ui.fonts(|f| (f.glyph_width(&font, '0'), f.row_height(&font)));
+    let cell_w = char_w * 2.0 + 6.0;
+    let btn_h = glyph_h + 2.0;
+    // One row on screen costs `btn_h` plus the vertical item spacing between
+    // rows. `ScrollArea::show_rows` takes the height *without* that gap and
+    // adds `ui.spacing().item_spacing.y` itself before dividing a scroll
+    // offset into rows - so the gap belongs to exactly one of the two numbers.
+    //
+    // It was being counted twice: the stride (23 px) was passed in as the
+    // no-spacing height, so the scroll area believed every row was 26 px. A
+    // request for row R then landed on row R * 23/26 = 0.885 R - the drift that
+    // made a hit at 0x1B16ED show rows from around 0x17E570, and made a hit
+    // near the end of the file look like it had scrolled to the bottom.
+    let row_gap = ui.spacing().item_spacing.y;
+    // Measured stride wins over the nominal one as soon as the grid has drawn
+    // two rows. Until then the estimate is used, and the correction arrives on
+    // the next frame - which is why a scroll request is re-applied until it
+    // lands.
+    let stride = if st.row_pitch > 1.0 { st.row_pitch } else { btn_h + row_gap };
+    // What `show_rows` must be told: the row height with the gap taken back out.
+    let row_h = (stride - row_gap).max(1.0);
+    let off_w = char_w * 8.0;
+    let dim_c = egui::Color32::from_rgb(100, 116, 139);
+    let byte_c = egui::Color32::from_rgb(226, 232, 240);
+    let ascii_c = egui::Color32::from_rgb(148, 163, 184);
+    let total_rows = (st.data.len() + HEX_ROW - 1) / HEX_ROW;
+    let mut jump: Option<(usize, bool)> = None;
+    // Whether the click that set `jump` came from the text column, so the
+    // keyboard can be pointed at the column the reader just touched.
+    let mut from_ascii = false;
+
+    // Everything the dump needs before the inspector takes a share: offset
+    // gutter, 16 byte cells each with its 2 px item spacing, the mid-row gap,
+    // the ASCII column, and the scrollbar gutter. The per-cell spacing is part
+    // of the budget: leaving it out cost the last byte column.
+    //
+    // The ASCII column is in the budget even while the inspector is open. It
+    // was dropped there to save width, but a hex dump without its text column
+    // is a dump you cannot read at a glance - the reader ends up decoding
+    // codepoints in the inspector one byte at a time. The inspector gives up
+    // the width instead, down to a floor where its own key/value table still
+    // fits.
+    let ascii_w = 12.0 + char_w * HEX_ROW as f32;
+    let grid_need = off_w + 6.0 + HEX_ROW as f32 * (cell_w + 2.0) + 6.0 + ascii_w + 40.0;
+    let avail_w = ui.available_width();
+    let insp_w = (avail_w - grid_need).clamp(240.0, 390.0);
+    let metrics = HexGridMetrics {
+        font: font.clone(),
+        char_w,
+        cell_w,
+        btn_h,
+        off_w,
+        dim_c,
+        byte_c,
+        ascii_c,
+    };
+
+    // The inspector is a right-hand pane: it reads the window at the cursor and
+    // costs width the dump wants, so it can be switched off.
+    // The pane takes a computed width, not a remembered one: a stale
+    // PanelState from an earlier session must not decide how much of the dump
+    // survives. Computed so the offset gutter, all sixteen cells and the ASCII
+    // column still fit beside it.
+    if st.show_inspector {
+        egui::SidePanel::right("hex_inspector")
+            .resizable(false)
+            .exact_width(insp_w)
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(15, 23, 42))
+                    .inner_margin(egui::Margin::same(10))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(30, 41, 59))),
+            )
+            .show_inside(ui, |ui| {
+                hex_inspector_ui(ui, &mut st);
+            });
+    }
+
+    // Clip the dump to the space the pane left. Without this the byte cells
+    // overflow and paint straight over the inspector - the greediest widget
+    // wins, which is not how a split pane should behave.
+    let grid_rect = ui.available_rect_before_wrap();
+    ui.set_clip_rect(grid_rect);
+    hex_grid_header(ui, &font, char_w, cell_w, btn_h, off_w, dim_c);
+
+    // Leave room for the status line under the grid.
+    let grid_h = (ui.available_height() - 26.0).max(180.0);
+    // Selection is read once per frame: the grid compares every cell against
+    // it, and a range lookup per cell would be needless work.
+    let sel_range = hex_sel(&st);
+    let mut sa = egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .max_height(grid_h);
+    // A find hit or a goto sets a row. The request is re-applied every frame
+    // until the row is actually inside the rendered range, because on the first
+    // frame the scroll area clamps the offset against a content height it has
+    // not measured yet - one shot lands short on a large file.
+    let mut pending_row: Option<usize> = st.scroll_to_row;
+    if let Some(r) = pending_row {
+        let off = hex_scroll_offset(r, stride, total_rows, row_gap, grid_h);
+        sa = sa.vertical_scroll_offset(off);
+    }
+    let mut landed = false;
+    // Measured from the rows this frame: the gap between the first two row tops
+    // in the rendered range. Reading it back means the scroll maths stops
+    // relying on the nominal height being exactly right.
+    let mut measured: Option<f32> = None;
+    let mut prev_top: Option<f32> = None;
+    sa.show_rows(ui, row_h, total_rows, |ui, range| {
+            if let Some(r) = pending_row {
+                if range.contains(&r) {
+                    landed = true;
+                }
+            }
+            ui.spacing_mut().item_spacing.y = row_gap;
+            for r in range {
+                let top = ui.cursor().min.y;
+                if let Some(p) = prev_top {
+                    if measured.is_none() {
+                        measured = Some(top - p);
+                    }
+                }
+                prev_top = Some(top);
+                hex_grid_row(ui, &*st, r, &metrics, cyan, sel_range, &mut jump, &mut from_ascii);
             }
         });
 
@@ -7430,23 +7651,7 @@ fn hex_editor_ui(ui: &mut egui::Ui) {
     }
 
     if let Some((j, shift)) = jump {
-        if shift {
-            if st.sel_anchor.is_none() {
-                st.sel_anchor = Some(st.cursor);
-            }
-        } else {
-            st.sel_anchor = None;
-        }
-        st.cursor = j;
-        st.nib_hi = true;
-        // The click names the column, so it also names the mode. Without this a
-        // reader clicks a letter, types, and watches two hex digits replace the
-        // byte instead - technically consistent, but nothing like what they
-        // meant.
-        st.ascii_edit = from_ascii;
-        st.byte_in = format!("{:02X}", st.data[j]);
-        // Clicking a byte hands the keyboard to the grid so typing edits it.
-        ui.memory_mut(|m| m.request_focus(grid_id));
+        hex_grid_apply_click(ui, st, j, shift, from_ascii, grid_id);
     }
 
     ui.add_space(4.0);
@@ -7454,6 +7659,7 @@ fn hex_editor_ui(ui: &mut egui::Ui) {
         ui.label(egui::RichText::new(&st.status).color(dim).size(11.0));
     }
 }
+
 
 /// One-line explanation of what each find target does, shown on hover.
 fn target_hint(t: crate::inspect::Target) -> &'static str {
@@ -7816,7 +8022,7 @@ fn show_runner_mode(
                             Ok("Cleared all fields".to_string())
                         }
                     };
-                    let mut out = runner.output.lock().unwrap();
+                    let mut out = lock_runner(&runner.output, "output");
                     *out = match res {
                         Ok(m) => m,
                         Err(e) => format!("ERROR: {}", e),
@@ -7891,13 +8097,8 @@ fn show_runner_mode(
         // that ships its own action button (`Extract >`, `Save`, `Connect >`)
         // already runs the tool, and the SFO editor does its own file work, so
         // a second Run button under either one only ever said "error".
-        let panel_drives = spec
-            .as_ref()
-            .map(panels::panel_has_action)
-            .unwrap_or(false);
-        let has_native = runner.native_func != "sfo_editor_panel";
-        let show_run = has_native && !panel_drives;
-        let is_running = *runner.running.lock().unwrap();
+        let show_run = drop_runs(runner);
+        let is_running = *lock_runner(&runner.running, "running");
         if show_run {
             let run_btn = ui.add_enabled(!is_running, egui::Button::new(
                 egui::RichText::new("Run").color(egui::Color32::WHITE).size(14.0)
@@ -7913,16 +8114,25 @@ fn show_runner_mode(
             runner.run();
         }
 
+        // A drop that landed in a field starts the tool here. One shot: the flag
+        // is cleared whether or not the run goes ahead, so a tool that is still
+        // working is never re-entered by a stale drop, and a tool that cannot
+        // run (a missing console key, an empty second input) reports that in the
+        // output the same way the button would.
+        if take_autostart(runner, is_running, show_run) {
+            runner.run();
+        }
+
         if is_running {
             ui.spinner();
-            let pct = *runner.progress.lock().unwrap();
+            let pct = *lock_runner(&runner.progress, "progress");
             ui.label(egui::RichText::new(format!("{}%", pct)).color(egui::Color32::from_rgb(34, 211, 238)));
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // No Clear when there is nothing to clear: a button that only ever
             // reports "already empty" is furniture.
-            if !runner.output.lock().unwrap().is_empty()
+            if !lock_runner(&runner.output, "output").is_empty()
                 && ui
                     .add(
                         egui::Button::new(
@@ -7936,7 +8146,7 @@ fn show_runner_mode(
                     )
                     .clicked()
             {
-                *runner.output.lock().unwrap() = String::new();
+                *lock_runner(&runner.output, "output") = String::new();
             }
         });
     });
@@ -7964,7 +8174,7 @@ fn show_runner_mode(
 /// inset, monospace, scrolling, selectable, capped at 200 px so a long run never
 /// pushes the page's own controls out of the window.
 fn output_console(ui: &mut egui::Ui, runner: &ToolRunner) {
-    let text = runner.output.lock().unwrap().clone();
+    let text = lock_runner(&runner.output, "output").clone();
     if text.trim().is_empty() {
         ui.label(
             egui::RichText::new("No output yet.")
@@ -8036,7 +8246,33 @@ fn drop_text_for(
     func: &str,
     has_file: bool,
     has_dir: bool,
+    runs: bool,
 ) -> Option<(&'static str, &'static str)> {
+    // What a drop does after it lands is part of the hint, not a surprise: a
+    // page that starts working on release says so, and a page that only fills a
+    // box does not pretend otherwise.
+    let (pick, folder_pick) = if runs {
+        (
+            "It goes into the first empty input, and the tool runs",
+            "It goes into the first empty folder input, and the tool runs",
+        )
+    } else {
+        (
+            "It goes into the first empty input on this page",
+            "It goes into the first empty folder input",
+        )
+    };
+    let (either_pick, either_folder) = if runs {
+        (
+            "It goes into whichever input is still empty, and the tool runs",
+            "It goes into whichever folder input is still empty, and the tool runs",
+        )
+    } else {
+        (
+            "It goes into whichever input is still empty",
+            "It goes into whichever folder input is still empty",
+        )
+    };
     match func {
         "hex_editor" => Some((
             "Drag and drop a file here",
@@ -8048,18 +8284,9 @@ fn drop_text_for(
         )),
         _ => match (has_file, has_dir) {
             (false, false) => None,
-            (true, true) => Some((
-                "Drag and drop a file or folder here",
-                "It goes into whichever input is still empty",
-            )),
-            (false, true) => Some((
-                "Drag and drop a folder here",
-                "It goes into the first empty folder input",
-            )),
-            (true, false) => Some((
-                "Drag and drop a file here",
-                "It goes into the first empty input on this page",
-            )),
+            (true, true) => Some(("Drag and drop a file or folder here", either_pick)),
+            (false, true) => Some(("Drag and drop a folder here", if runs { folder_pick } else { either_folder })),
+            (true, false) => Some(("Drag and drop a file here", pick)),
         },
     }
 }
@@ -8095,7 +8322,32 @@ fn drop_banner_text(runner: &ToolRunner) -> Option<(&'static str, &'static str)>
         return None;
     }
     let (has_file, has_dir) = drop_kinds(runner);
-    drop_text_for(&runner.native_func, has_file, has_dir)
+    drop_text_for(&runner.native_func, has_file, has_dir, drop_runs(runner))
+}
+
+/// Whether a drop on this page starts the tool or only fills a box.
+///
+/// Same rule as the Run button: a tool with its own transcribed action buttons
+/// runs from those, because they mean different things and a drop cannot say
+/// which one it wants. Everything else runs.
+fn drop_runs(runner: &ToolRunner) -> bool {
+    // Answer was computed once in `ToolRunner::new` with the exact predicate
+    // below; this read is the whole hot path.
+    runner.runs_on_drop
+}
+
+/// Consumes the run a drop armed. Returns true when this frame starts the tool.
+///
+/// One shot whether or not it fires: a drop that could not start - the tool is
+/// still working, or this page has no Run to press - is spent here, so it can
+/// never fire late against a form the reader has since changed. The flag is
+/// cleared before the check for that reason, not after it.
+fn take_autostart(runner: &mut ToolRunner, is_running: bool, can_run: bool) -> bool {
+    if !runner.autostart {
+        return false;
+    }
+    runner.autostart = false;
+    !is_running && can_run
 }
 
 /// The drop zone itself.
@@ -8205,7 +8457,7 @@ fn drop_zone(ui: &mut egui::Ui, runner: &ToolRunner) {
 /// surface, and a grid of labels inside a scrolling area would have to be
 /// measured to stay centred.
 fn hex_drop_zone(ui: &mut egui::Ui, dim: egui::Color32) {
-    let (line, sub) = drop_text_for("hex_editor", false, false)
+    let (line, sub) = drop_text_for("hex_editor", false, false, false)
         .unwrap_or(("Drag and drop a file here", ""));
 
     let avail = ui.available_rect_before_wrap();
@@ -8531,6 +8783,10 @@ fn drop_fill_runner(runner: &mut ToolRunner, path: &std::path::Path) -> Option<S
             st.set_text(id, &text);
         }
     }
+    // The path is in the field, so the next frame runs the tool. Panels that
+    // ship their own action button are excluded: those buttons mean different
+    // things, and picking one on the reader's behalf is not a drop landing.
+    runner.autostart = drop_runs(runner);
     None
 }
 
@@ -9423,7 +9679,7 @@ mod drop_tests {
         // The hex editor has no fields, so its hint comes from the function
         // name. It is the one page whose hint is drawn in the middle of the
         // empty space rather than as a strip, and both read from this text.
-        let (line, sub) = drop_text_for("hex_editor", false, false).expect("hex hint");
+        let (line, sub) = drop_text_for("hex_editor", false, false, false).expect("hex hint");
         assert_eq!(line, "Drag and drop a file here");
         assert!(sub.contains("EBOOT.BIN"), "{sub}");
         // "below" would be wrong here: the hint sits in the space the file
@@ -9433,7 +9689,7 @@ mod drop_tests {
 
     #[test]
     fn a_page_with_nothing_to_drop_onto_says_nothing() {
-        assert_eq!(drop_text_for("eboot_info", false, false), None);
+        assert_eq!(drop_text_for("eboot_info", false, false, false), None);
     }
 
     #[test]
@@ -9517,6 +9773,107 @@ mod drop_tests {
     }
 
     #[test]
+    fn a_drop_arms_the_run_on_a_page_that_runs_from_its_run_button() {
+        // The whole point of the drop: the path lands and the tool starts. A
+        // drop that only fills a box makes the reader click the button they
+        // were about to click anyway, which is the second click this removes.
+        let t = all_tools()
+            .into_iter()
+            .find(|t| t.name == "RIF to RAP")
+            .expect("RIF to RAP");
+        let mut r = ToolRunner::new(&t);
+        assert!(drop_runs(&r), "RIF to RAP runs from its Run button");
+        let _ = drop_fill_runner(&mut r, std::path::Path::new("C:/tmp/a.rif"));
+        assert!(r.autostart, "the drop did not arm the run");
+    }
+
+    #[test]
+    fn a_drop_does_not_arm_a_page_whose_own_buttons_run_it() {
+        // Eboot Decrypter ships Extract / Extract / Decrypt. Picking one on the
+        // reader's behalf would be the drop guessing, so it only fills the box.
+        let t = all_tools()
+            .into_iter()
+            .find(|t| t.name == "Eboot Decrypter")
+            .expect("Eboot Decrypter");
+        let mut r = ToolRunner::new(&t);
+        assert!(!drop_runs(&r), "a button-driven panel must not autostart");
+        let _ = drop_fill_runner(&mut r, std::path::Path::new("C:/tmp/EBOOT.BIN"));
+        assert!(!r.autostart);
+    }
+
+    #[test]
+    fn the_run_button_and_the_drop_autostart_agree_on_every_tool() {
+        // Two predicates that answer the same question drift apart quietly. This
+        // pins them together: whatever shows a Run button is what a drop runs.
+        for t in all_tools() {
+            let r = ToolRunner::new(&t);
+            let spec = panels::panel_for(&t.name);
+            let panel_drives = spec
+                .as_ref()
+                .map(panels::panel_has_action)
+                .unwrap_or(false);
+            let run_button = t.native_func != "sfo_editor_panel" && !panel_drives;
+            assert_eq!(
+                run_button,
+                drop_runs(&r),
+                "{} disagrees about whether it runs itself",
+                t.name
+            );
+        }
+    }
+
+    #[test]
+    fn a_drop_runs_once_and_then_the_flag_is_spent() {
+        // The armed run is consumed on the frame it is read, so a tool that is
+        // mid-run is not re-entered by the same drop on the next frame.
+        let t = all_tools()
+            .into_iter()
+            .find(|t| t.name == "RIF to RAP")
+            .expect("RIF to RAP");
+        let mut r = ToolRunner::new(&t);
+        let _ = drop_fill_runner(&mut r, std::path::Path::new("C:/tmp/a.rif"));
+        assert!(take_autostart(&mut r, false, true), "the drop did not run");
+        assert!(!take_autostart(&mut r, false, true), "the drop ran twice");
+    }
+
+    #[test]
+    fn a_drop_that_could_not_run_is_spent_not_saved_up() {
+        // Dropped while the previous job was still working: the click would have
+        // been refused, so the drop is refused too - and does not fire later on
+        // its own once the spinner clears.
+        let t = all_tools()
+            .into_iter()
+            .find(|t| t.name == "RIF to RAP")
+            .expect("RIF to RAP");
+        let mut r = ToolRunner::new(&t);
+        let _ = drop_fill_runner(&mut r, std::path::Path::new("C:/tmp/a.rif"));
+        assert!(!take_autostart(&mut r, true, true), "ran while busy");
+        assert!(!take_autostart(&mut r, false, true), "fired late after the spinner");
+    }
+
+    #[test]
+    fn a_drop_on_a_page_with_no_run_button_does_not_start_anything() {
+        let t = all_tools()
+            .into_iter()
+            .find(|t| t.name == "Eboot Decrypter")
+            .expect("Eboot Decrypter");
+        let mut r = ToolRunner::new(&t);
+        let can_run = drop_runs(&r);
+        assert!(!take_autostart(&mut r, false, can_run));
+    }
+
+    #[test]
+    fn a_page_that_autostarts_says_so_under_the_drop() {
+        let t = all_tools()
+            .into_iter()
+            .find(|t| t.name == "RIF to RAP")
+            .expect("RIF to RAP");
+        let r = ToolRunner::new(&t);
+        let (_, sub) = drop_banner_text(&r).expect("banner");
+        assert!(sub.contains("runs"), "{sub}");
+    }
+
+    #[test]
     fn the_panel_box_gets_the_path_not_the_field_under_it() {
         // Eboot Decrypter draws two browse boxes: input first, output second.
         // The first drop fills the input box and leaves the output box alone.
@@ -9569,10 +9926,10 @@ mod drop_tests {
         r.run();
         // The refusal is written before any thread is spawned, so this reads the
         // same output a reader sees when they skip the prompt and then hit Run.
-        let out = r.output.lock().unwrap().clone();
+        let out = lock_runner(&r.output, "output").clone();
         assert!(out.contains("Blocked"), "{out}");
         assert!(out.contains("Console keys"), "{out}");
-        assert!(!*r.running.lock().unwrap(), "nothing is left spinning");
+        assert!(!*lock_runner(&r.running, "running"), "nothing is left spinning");
     }
 
     #[test]

@@ -4,6 +4,23 @@ Versions follow `MAJOR.MINOR.PATCH`, with `-beta` on a build that has not been
 through a release cycle yet. `version.txt` is the shipped truth; the feed the
 toolset reads names the same string.
 
+## v1.0.4-beta
+
+Drop a file and the tool runs.
+
+- Dropping a file or folder onto a tool fills the first empty input and starts
+  the tool, the same way the Run button would. A one-file job is one drag
+  instead of a drag and a click.
+- One shot: the drop arms a single run, so a tool that is still working is never
+  re-entered by a stale drop. A tool that cannot start yet - a missing console
+  key, a second input still empty - reports it in the output box exactly as the
+  button would.
+- Pages whose own buttons do the work keep the old behaviour. The drop fills the
+  box and waits, because `Extract`, `Save` and `Connect` mean different things
+  and a drop cannot say which one it wants.
+- The drop panel says which of the two a page does, so the release is never a
+  surprise.
+
 ## v1.0.3-beta
 
 A label is no longer allowed to be cut off.
