@@ -16,6 +16,7 @@ mod identity;
 mod update;
 mod updater;
 mod assoc;
+mod lang;
 
 use eframe::egui;
 use std::path::PathBuf;
@@ -119,6 +120,42 @@ fn theme_save(ix: usize) {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(&p, THEMES[ix.min(THEMES.len() - 1)].name);
+    }
+}
+
+fn lang_file() -> Option<PathBuf> {
+    assoc::roaming().map(|d| d.join("language.txt"))
+}
+
+fn lang_load() -> usize {
+    let Some(p) = lang_file() else { return 0; };
+    match std::fs::read_to_string(&p) {
+        Ok(code) => {
+            let code = code.trim();
+            lang::LANGS.iter().position(|l| l.code.eq_ignore_ascii_case(code)).unwrap_or(0)
+        }
+        Err(_) => 0,
+    }
+}
+
+fn lang_save(ix: usize) {
+    if let Some(p) = lang_file() {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&p, lang::LANGS[ix.min(lang::LANGS.len() - 1)].code);
+    }
+}
+
+/// Display name of a theme in the current interface language.
+fn theme_label(ix: usize) -> &'static str {
+    match ix {
+        0 => lang::tr(lang::BLUE),
+        1 => lang::tr(lang::RED),
+        2 => lang::tr(lang::ORANGE),
+        3 => lang::tr(lang::YELLOW),
+        4 => lang::tr(lang::GREEN),
+        _ => lang::tr(lang::GRAY),
     }
 }
 
@@ -406,6 +443,35 @@ fn setup_fonts(ctx: &egui::Context) {
     style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(71, 85, 105);
     style.visuals.selection.bg_fill = egui::Color32::from_rgb(59, 130, 246);
     ctx.set_style(style);
+    add_cjk_fonts(ctx);
+}
+
+/// egui's bundled faces carry no CJK glyphs. Windows ships them, so the
+/// Chinese, Japanese and Korean faces are read from the system font folder at
+/// runtime and appended as fallbacks - nothing embedded, so the exe does not
+/// grow. Latin text keeps the default face; missing font files are skipped.
+fn add_cjk_fonts(ctx: &egui::Context) {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let dir = std::path::Path::new(&windir).join("Fonts");
+    let candidates: [(&str, &str); 3] = [
+        ("cjk_sc", "msyh.ttc"),
+        ("cjk_jp", "msgothic.ttc"),
+        ("cjk_kr", "malgun.ttf"),
+    ];
+    let mut fonts = egui::FontDefinitions::default();
+    let mut added = false;
+    for (name, file) in candidates {
+        if let Ok(bytes) = std::fs::read(dir.join(file)) {
+            fonts.font_data.insert(name.to_string(), egui::FontData::from_owned(bytes).into());
+            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.entry(fam).or_default().push(name.to_string());
+            }
+            added = true;
+        }
+    }
+    if added {
+        ctx.set_fonts(fonts);
+    }
 }
 
 #[derive(Clone)]
@@ -2725,7 +2791,7 @@ fn tool_card(ui: &mut egui::Ui, tool: &ToolDef) -> bool {
                     let btn = ui.add_enabled(
                         blocked.is_none(),
                         egui::Button::new(
-                            egui::RichText::new("Launch")
+                            egui::RichText::new(lang::tr(lang::LAUNCH))
                                 .color(label_color)
                                 .size(13.0),
                         )
@@ -3020,16 +3086,19 @@ const CHANGELOG: &[Release] = &[
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     General,
+    Language,
     Credits,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 2] = [SettingsTab::General, SettingsTab::Credits];
+    const ALL: [SettingsTab; 3] =
+        [SettingsTab::General, SettingsTab::Language, SettingsTab::Credits];
 
     fn label(self) -> &'static str {
         match self {
-            SettingsTab::General => "General",
-            SettingsTab::Credits => "Credits",
+            SettingsTab::General => lang::tr(lang::GENERAL),
+            SettingsTab::Language => lang::tr(lang::LANGUAGE),
+            SettingsTab::Credits => lang::tr(lang::CREDITS),
         }
     }
 }
@@ -3095,6 +3164,13 @@ impl App {
     fn new(ctx: &egui::Context) -> Self {
         let theme_ix = theme_load();
         apply_theme(theme_ix);
+        // PS3LANG=<code> forces a language for screenshot runs; normal launches
+        // read %APPDATA%\PS3AIO\language.txt.
+        let lang_ix = std::env::var("PS3LANG")
+            .ok()
+            .and_then(|c| lang::LANGS.iter().position(|l| l.code.eq_ignore_ascii_case(c.trim())))
+            .unwrap_or_else(lang_load);
+        lang::set(lang_ix);
         let tools = all_tools();
         let mut cats: Vec<&'static str> = Vec::new();
         for t in &tools {
@@ -3240,6 +3316,7 @@ impl App {
                 .to_ascii_lowercase()
                 .as_str()
             {
+                "language" => SettingsTab::Language,
                 "credits" => SettingsTab::Credits,
                 _ if std::env::var("PS3CREDITS").is_ok() => SettingsTab::Credits,
                 _ => SettingsTab::General,
@@ -3687,11 +3764,11 @@ impl App {
         ui.add_space(4.0);
         for line in [
             "Updated to Rust by <ElonTusk>".to_string(),
-            format!("{} tools loaded", self.tools.len()),
+            lang::tr(lang::TOOLS_LOADED).replacen("{}", &self.tools.len().to_string(), 1),
             if update::TEST_BUILD {
-                format!("build {} (TEST)", update::release_label())
+                format!("{} {} (TEST)", lang::tr(lang::BUILD), update::release_label())
             } else {
-                format!("build {}", update::release_label())
+                format!("{} {}", lang::tr(lang::BUILD), update::release_label())
             },
         ] {
             ui.label(egui::RichText::new(line).color(muted).size(12.0));
@@ -3699,7 +3776,7 @@ impl App {
         ui.add_space(10.0);
         ui.separator();
         ui.add_space(8.0);
-        settings_heading(ui, "File types");
+        settings_heading(ui, lang::tr(lang::HEADING_FILE_TYPES));
         self.file_types_ui(ui);
         ui.add_space(10.0);
         ui.separator();
@@ -3733,21 +3810,19 @@ impl App {
         let status_line = match &status {
             None => None,
             Some(update::Status::Checking) => {
-                Some(("Checking for updates...".to_string(), muted, false))
+                Some((lang::tr(lang::CHECKING).to_string(), muted, false))
             }
             Some(update::Status::Current { .. }) => {
-                Some(("Up to date".to_string(), good, false))
+                Some((lang::tr(lang::UP_TO_DATE).to_string(), good, false))
             }
             Some(update::Status::Outdated { latest, .. }) => Some((
-                format!(
-                    "{} available - click to update",
-                    update::release_label_of(latest)
-                ),
+                lang::tr(lang::UPDATE_AVAILABLE)
+                    .replacen("{}", &update::release_label_of(latest), 1),
                 link_col,
                 true,
             )),
             Some(update::Status::Unreachable(_)) => {
-                Some(("Update check failed - retry".to_string(), link_col, true))
+                Some((lang::tr(lang::UPDATE_FAILED).to_string(), link_col, true))
             }
         };
         if let Some((text, color, clickable)) = status_line {
@@ -3795,7 +3870,7 @@ impl App {
     /// colour; the selected one carries a white ring. The pick is applied
     /// immediately and saved to %APPDATA%\PS3AIO\theme.txt.
     fn settings_theme_ui(&mut self, ui: &mut egui::Ui) {
-        settings_heading(ui, "Theme");
+        settings_heading(ui, lang::tr(lang::HEADING_THEME));
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -3803,7 +3878,7 @@ impl App {
                 let selected = self.theme_ix == ix;
                 let btn = ui.add(
                     egui::Button::new(
-                        egui::RichText::new(theme.name)
+                        egui::RichText::new(theme_label(ix))
                             .color(ink_on_accent())
                             .size(12.0)
                             .strong(),
@@ -3834,11 +3909,11 @@ impl App {
     fn settings_keys_ui(&mut self, ui: &mut egui::Ui) {
         let muted = egui::Color32::from_rgb(100, 116, 139);
         let good = egui::Color32::from_rgb(134, 239, 172);
-        settings_heading(ui, "Console keys");
+        settings_heading(ui, lang::tr(lang::HEADING_CONSOLE_KEYS));
         ui.add_space(2.0);
         let keys_text = match &self.identity {
             Some(id) => id.footer_line(),
-            None => "Console keys not set".to_string(),
+            None => lang::tr(lang::KEYS_NOT_SET).to_string(),
         };
         let keys_col = match &self.identity {
             Some(_) => good,
@@ -3847,19 +3922,70 @@ impl App {
         ui.label(egui::RichText::new(keys_text).color(keys_col).size(12.0));
         ui.add_space(4.0);
         ui.label(
-            egui::RichText::new(
-                "The PS3 Liberator runs as your console. The EID root key and PSN id are kept for this session only.",
-            )
-            .color(muted)
-            .size(11.0),
+            egui::RichText::new(lang::tr(lang::KEYS_NOTE))
+                .color(muted)
+                .size(11.0),
         );
         ui.add_space(6.0);
         if ui
-            .add(egui::Button::new(egui::RichText::new("Set console keys...").size(12.0)))
+            .add(egui::Button::new(egui::RichText::new(lang::tr(lang::SET_KEYS)).size(12.0)))
             .clicked()
         {
             self.identity_prompt = true;
         }
+    }
+
+    /// Settings -> Language: one button per interface language, each written
+    /// in its own language. The pick applies immediately and is saved to
+    /// %APPDATA%\PS3AIO\language.txt by its code.
+    fn settings_language_ui(&mut self, ui: &mut egui::Ui) {
+        let muted = egui::Color32::from_rgb(100, 116, 139);
+        settings_heading(ui, lang::tr(lang::HEADING_LANGUAGE));
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new(lang::tr(lang::LANG_NOTE))
+                .color(muted)
+                .size(11.0),
+        );
+        ui.add_space(10.0);
+        let cur = lang::current();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            for (ix, l) in lang::LANGS.iter().enumerate() {
+                let selected = cur == ix;
+                let btn = ui.add(
+                    egui::Button::new(
+                        egui::RichText::new(l.name)
+                            .color(if selected {
+                                ink_on_accent()
+                            } else {
+                                egui::Color32::from_rgb(226, 232, 240)
+                            })
+                            .size(12.0)
+                            .strong(),
+                    )
+                    .fill(if selected {
+                        accent()
+                    } else {
+                        egui::Color32::from_rgb(22, 31, 48)
+                    })
+                    .stroke(if selected {
+                        egui::Stroke::NONE
+                    } else {
+                        egui::Stroke::new(1.0, egui::Color32::from_rgb(51, 65, 85))
+                    })
+                    .rounding(6.0)
+                    .min_size(egui::vec2(160.0, 28.0)),
+                );
+                if btn.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if btn.clicked() && !selected {
+                    lang::set(ix);
+                    lang_save(ix);
+                }
+            }
+        });
     }
 
     /// Settings -> Credits: whose work this is, before the list of everyone
@@ -3926,25 +4052,21 @@ impl App {
         let forced = assoc::forced_exts();
 
         ui.label(
-            egui::RichText::new("Open a PS3 file with this toolset")
+            egui::RichText::new(lang::tr(lang::FT_TITLE))
                 .size(14.0)
                 .strong()
                 .color(egui::Color32::from_rgb(226, 232, 240)),
         );
         ui.add_space(2.0);
         ui.label(
-            egui::RichText::new(
-                "Registers under HKEY_CURRENT_USER only - no admin prompt, no machine-wide keys. \
-                 A double-click on a registered file opens that one tool and nothing else: no sidebar, \
-                 no category tree. The full window is one click away.",
-            )
+            egui::RichText::new(lang::tr(lang::FT_DESC))
             .size(11.0)
             .color(body),
         );
         ui.add_space(8.0);
 
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("This exe").size(11.0).color(muted));
+            ui.label(egui::RichText::new(lang::tr(lang::FT_THIS_EXE)).size(11.0).color(muted));
             let exe = assoc::exe_path().display().to_string();
             // Elided from the left: the tail of a path is the part that
             // identifies the build, and the full string would push the window
@@ -3959,44 +4081,41 @@ impl App {
             .on_hover_text(exe);
         });
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("State").size(11.0).color(muted));
+            ui.label(egui::RichText::new(lang::tr(lang::FT_STATE)).size(11.0).color(muted));
             if live {
-                ui.label(egui::RichText::new("registered for this exe").size(11.0).color(good));
+                ui.label(egui::RichText::new(lang::tr(lang::FT_LIVE)).size(11.0).color(good));
             } else if stale {
                 ui.label(
-                    egui::RichText::new("registered for another path - Fix paths repoints it here")
+                    egui::RichText::new(lang::tr(lang::FT_STALE))
                         .size(11.0)
                         .color(egui::Color32::from_rgb(245, 158, 11)),
                 );
             } else {
-                ui.label(egui::RichText::new("not registered").size(11.0).color(muted));
+                ui.label(egui::RichText::new(lang::tr(lang::FT_NONE)).size(11.0).color(muted));
             }
         });
 
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Default").size(11.0).color(muted));
+            ui.label(egui::RichText::new(lang::tr(lang::FT_DEFAULT)).size(11.0).color(muted));
             if forced.len() == assoc::KINDS.len() {
                 ui.label(
-                    egui::RichText::new(format!(
-                        "all {} extensions open with this toolset",
-                        forced.len()
-                    ))
+                    egui::RichText::new(lang::tr(lang::FT_ALL_DEFAULT))
                     .size(11.0)
                     .color(good),
                 );
             } else if !forced.is_empty() {
                 ui.label(
-                    egui::RichText::new(format!(
-                        "{} of {} set to this toolset - Install extensions forces the rest",
-                        forced.len(),
-                        assoc::KINDS.len()
+                    egui::RichText::new(lang::fill2(
+                        lang::tr(lang::FT_SOME_DEFAULT),
+                        &forced.len().to_string(),
+                        &assoc::KINDS.len().to_string(),
                     ))
                     .size(11.0)
                     .color(egui::Color32::from_rgb(245, 158, 11)),
                 );
             } else {
                 ui.label(
-                    egui::RichText::new("nothing yet - these files still open with whatever Windows chose")
+                    egui::RichText::new(lang::tr(lang::FT_NO_DEFAULT))
                         .size(11.0)
                         .color(muted),
                 );
@@ -4005,7 +4124,7 @@ impl App {
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let inst_label = if live { "Installed Extensions" } else { "Install extensions" };
+            let inst_label = if live { lang::tr(lang::FT_INSTALLED) } else { lang::tr(lang::FT_INSTALL) };
             let inst = ui.add(
                 egui::Button::new(egui::RichText::new(inst_label).color(ink_on_accent()).size(12.0))
                     .fill(accent())
@@ -4030,11 +4149,11 @@ impl App {
             // registration. The cyan button beside this one is the only place
             // defaults are ever taken.
             let label = if live {
-                "Scan folder"
+                lang::tr(lang::FT_SCAN)
             } else if stale {
-                "Fix paths"
+                lang::tr(lang::FT_FIX)
             } else {
-                "Install extensions"
+                lang::tr(lang::FT_INSTALL)
             };
             let reg = ui.add(
                 egui::Button::new(
@@ -4068,7 +4187,7 @@ impl App {
                 });
             }
             let rem = ui.add(
-                egui::Button::new(egui::RichText::new("Remove").color(egui::Color32::WHITE).size(12.0))
+                egui::Button::new(egui::RichText::new(lang::tr(lang::FT_REMOVE)).color(egui::Color32::WHITE).size(12.0))
                     .fill(egui::Color32::from_rgb(239, 68, 68))
                     .min_size(egui::vec2(90.0, 26.0)),
             );
@@ -4091,7 +4210,7 @@ impl App {
         ui.separator();
         ui.add_space(4.0);
         ui.label(
-            egui::RichText::new("What each extension opens")
+            egui::RichText::new(lang::tr(lang::FT_WHAT_OPENS))
                 .size(12.0)
                 .strong()
                 .color(egui::Color32::from_rgb(226, 232, 240)),
@@ -4136,7 +4255,7 @@ impl App {
         let muted = egui::Color32::from_rgb(100, 116, 139);
         let body = egui::Color32::from_rgb(148, 163, 184);
         let cyan = accent();
-        settings_heading(ui, "The two files you can edit");
+        settings_heading(ui, lang::tr(lang::HEADING_TWO_FILES));
         ui.label(
             egui::RichText::new(
                 "Both are written on first launch and never overwritten. Delete one and the \
@@ -4182,7 +4301,7 @@ impl App {
             // pushed this button past the window edge, and it is already named
             // in full by the two lines above it.
             let folder = ui.add(
-                egui::Button::new(egui::RichText::new("Open folder").size(11.0))
+                egui::Button::new(egui::RichText::new(lang::tr(lang::FT_OPEN_FOLDER)).size(11.0))
                     .min_size(egui::vec2(0.0, 24.0)),
             );
             if folder.hovered() {
@@ -4885,7 +5004,7 @@ impl eframe::App for App {
                 let wn_selected = self.show_whats_new;
                 let wn = ui.add(
                     egui::Button::new(
-                        egui::RichText::new("What's New")
+                        egui::RichText::new(lang::tr(lang::WHATS_NEW))
                             .color(if wn_selected {
                                 egui::Color32::WHITE
                             } else {
@@ -4952,7 +5071,7 @@ impl eframe::App for App {
                         ui.vertical_centered(|ui| {
                             let settings = ui.add(
                                 egui::Button::new(
-                                    egui::RichText::new("Settings...")
+                                    egui::RichText::new(lang::tr(lang::SETTINGS_BTN))
                                         .color(egui::Color32::from_rgb(226, 232, 240))
                                         .size(12.0)
                                         .strong(),
@@ -5093,7 +5212,7 @@ impl eframe::App for App {
         // above whatever page is showing.
         if self.show_settings {
             let mut open = true;
-            egui::Window::new(egui::RichText::new("Settings").size(19.0).strong())
+            egui::Window::new(egui::RichText::new(lang::tr(lang::SETTINGS)).size(19.0).strong())
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
@@ -5149,6 +5268,12 @@ impl eframe::App for App {
                                 .id_salt("settings_general_scroll")
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| self.settings_general_ui(ui, ctx));
+                        }
+                        SettingsTab::Language => {
+                            egui::ScrollArea::vertical()
+                                .id_salt("settings_language_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| self.settings_language_ui(ui));
                         }
                         SettingsTab::Credits => {
                             egui::ScrollArea::vertical()
@@ -5232,7 +5357,7 @@ fn whats_new_page(ui: &mut egui::Ui, tool_count: usize) {
             // each one into a single line that is hard to find the start of.
             ui.set_max_width(760.0);
 
-            ui.heading(egui::RichText::new("What's New").color(ink).size(26.0));
+            ui.heading(egui::RichText::new(lang::tr(lang::WHATS_NEW)).color(ink).size(26.0));
             ui.add_space(8.0);
 
             // The chips describe the build that is running, so they sit once,
@@ -8402,7 +8527,7 @@ fn show_runner_mode(
         let is_running = *lock_runner(&runner.running, "running");
         if show_run {
             let run_btn = ui.add_enabled(!is_running, egui::Button::new(
-                egui::RichText::new("Run").color(ink_on_accent()).size(14.0)
+                egui::RichText::new(lang::tr(lang::RUN)).color(ink_on_accent()).size(14.0)
             ).fill(accent()).rounding(6.0).min_size(egui::vec2(80.0, 32.0)));
             if run_btn.clicked() {
                 run_now = true;
@@ -8438,7 +8563,7 @@ fn show_runner_mode(
                 && ui
                     .add(
                         egui::Button::new(
-                            egui::RichText::new("Clear output")
+                            egui::RichText::new(lang::tr(lang::CLEAR_OUTPUT))
                                 .color(egui::Color32::from_rgb(100, 116, 139))
                                 .size(12.0),
                         )
@@ -8479,7 +8604,7 @@ fn output_console(ui: &mut egui::Ui, runner: &ToolRunner) {
     let text = lock_runner(&runner.output, "output").clone();
     if text.trim().is_empty() {
         ui.label(
-            egui::RichText::new("No output yet.")
+            egui::RichText::new(lang::tr(lang::NO_OUTPUT))
                 .color(egui::Color32::from_rgb(71, 85, 105))
                 .size(11.5)
                 .italics(),
@@ -8555,24 +8680,24 @@ fn drop_text_for(
     // box does not pretend otherwise.
     let (pick, folder_pick) = if runs {
         (
-            "It goes into the first empty input, and the tool runs",
-            "It goes into the first empty folder input, and the tool runs",
+            lang::tr(lang::RUNS_FIRST),
+            lang::tr(lang::RUNS_FOLDER_FIRST),
         )
     } else {
         (
-            "It goes into the first empty input on this page",
-            "It goes into the first empty folder input",
+            lang::tr(lang::FILLS_FIRST),
+            lang::tr(lang::FILLS_FOLDER_FIRST),
         )
     };
     let (either_pick, either_folder) = if runs {
         (
-            "It goes into whichever input is still empty, and the tool runs",
-            "It goes into whichever folder input is still empty, and the tool runs",
+            lang::tr(lang::RUNS_EITHER),
+            lang::tr(lang::RUNS_EITHER_FOLDER),
         )
     } else {
         (
-            "It goes into whichever input is still empty",
-            "It goes into whichever folder input is still empty",
+            lang::tr(lang::FILLS_EITHER),
+            lang::tr(lang::FILLS_EITHER_FOLDER),
         )
     };
     match func {
@@ -8586,9 +8711,9 @@ fn drop_text_for(
         )),
         _ => match (has_file, has_dir) {
             (false, false) => None,
-            (true, true) => Some(("Drag and drop a file or folder here", either_pick)),
-            (false, true) => Some(("Drag and drop a folder here", if runs { folder_pick } else { either_folder })),
-            (true, false) => Some(("Drag and drop a file here", pick)),
+            (true, true) => Some((lang::tr(lang::DRAG_BOTH), either_pick)),
+            (false, true) => Some((lang::tr(lang::DRAG_FOLDER), if runs { folder_pick } else { either_folder })),
+            (true, false) => Some((lang::tr(lang::DRAG_FILE), pick)),
         },
     }
 }
