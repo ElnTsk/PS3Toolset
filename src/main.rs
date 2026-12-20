@@ -352,10 +352,17 @@ struct ToolRunner {
     /// starts the tool the way the Run button would. A drop that only fills a
     /// box and then waits for a second click is a drop that went half way.
     autostart: bool,
-    /// Cached answer to the drop-runs question: same predicate as the Run
-    /// button (`native_func != "sfo_editor_panel" && !panel_has_action`),
-    /// computed once here in `new` because the hot path answers it every frame
-    /// and `panel_for` builds a whole PanelSpec just to say yes or no.
+    /// Cached answer to the Run-button question
+    /// (`native_func != "sfo_editor_panel" && !panel_has_action`), computed
+    /// once here in `new` beside the panel seed. A page whose panel ships its
+    /// own action buttons does not draw a second Run under them.
+    run_button: bool,
+    /// Cached answer to the drop-runs question: a drop on this page starts the
+    /// tool. Every Run-button page says yes, and a panel page says yes when its
+    /// action button is the tool's one action on the dropped path
+    /// (`panel_runs_on_drop`). Computed once here because the hot path answers
+    /// it every frame and `panel_for` builds a whole PanelSpec just to say yes
+    /// or no.
     runs_on_drop: bool,
     /// Set when the tool has a transcribed original-look panel.
     panel: Option<panels::PanelState>,
@@ -384,11 +391,12 @@ impl ToolRunner {
             };
             (f.clone(), val)
         }).collect();
-        // One panel_for here serves both the seeded panel and the cached
-        // drop-runs answer; the hot path never asks again.
+        // One panel_for here serves the seeded panel, the Run-button answer
+        // and the drop-runs answer; the hot path never asks again.
         let panel_spec = panels::panel_for(tool.name);
-        let runs_on_drop = tool.native_func != "sfo_editor_panel"
-            && !panel_spec.as_ref().map(panels::panel_has_action).unwrap_or(false);
+        let panel_drives = panel_spec.as_ref().map(panels::panel_has_action).unwrap_or(false);
+        let run_button = tool.native_func != "sfo_editor_panel" && !panel_drives;
+        let runs_on_drop = run_button || (panel_drives && panel_runs_on_drop(&tool.native_func));
         Self {
             tool_name: tool.name.to_string(),
             tool_desc: tool.desc.to_string(),
@@ -399,6 +407,7 @@ impl ToolRunner {
             progress: Arc::new(Mutex::new(0)),
             auto_out: String::new(),
             autostart: false,
+            run_button,
             runs_on_drop,
             panel: panel_spec.map(|mut spec| {
                 panels::caption_bindings(&mut spec.items, &caption_map(tool.name));
@@ -8104,7 +8113,7 @@ fn show_runner_mode(
         // that ships its own action button (`Extract >`, `Save`, `Connect >`)
         // already runs the tool, and the SFO editor does its own file work, so
         // a second Run button under either one only ever said "error".
-        let show_run = drop_runs(runner);
+        let show_run = runner.run_button;
         let is_running = *lock_runner(&runner.running, "running");
         if show_run {
             let run_btn = ui.add_enabled(!is_running, egui::Button::new(
@@ -8125,8 +8134,9 @@ fn show_runner_mode(
         // is cleared whether or not the run goes ahead, so a tool that is still
         // working is never re-entered by a stale drop, and a tool that cannot
         // run (a missing console key, an empty second input) reports that in the
-        // output the same way the button would.
-        if take_autostart(runner, is_running, show_run) {
+        // output the same way the button would. `drop_runs` is what the page
+        // itself said a drop would do, so a fill-only panel stays fill-only.
+        if take_autostart(runner, is_running, drop_runs(runner)) {
             runner.run();
         }
 
@@ -8334,21 +8344,63 @@ fn drop_banner_text(runner: &ToolRunner) -> Option<(&'static str, &'static str)>
 
 /// Whether a drop on this page starts the tool or only fills a box.
 ///
-/// Same rule as the Run button: a tool with its own transcribed action buttons
-/// runs from those, because they mean different things and a drop cannot say
-/// which one it wants. Everything else runs.
+/// True for every page that draws a Run button, and for the panel pages whose
+/// own action button is the tool's one action on the dropped path
+/// (`panel_runs_on_drop`) - the eboot family and the single-action inspectors
+/// and converters. A panel whose buttons pick between different jobs, or whose
+/// run needs inputs a drop cannot supply, stays fill-only.
 fn drop_runs(runner: &ToolRunner) -> bool {
-    // Answer was computed once in `ToolRunner::new` with the exact predicate
-    // below; this read is the whole hot path.
+    // Answer was computed once in `ToolRunner::new`; this read is the whole
+    // hot path.
     runner.runs_on_drop
+}
+
+/// Panel pages that start on a drop.
+///
+/// A page with a transcribed panel and its own action button runs through the
+/// same `runner.run()` that button calls, so a drop can press that button for
+/// the reader wherever the panel has ONE action on the dropped path. That is
+/// the eboot family (Decrypter, Resigner, Firmware Resigner, Info, String
+/// Patcher) and the single-action path tools beside it: extract a package,
+/// read a content ID, inspect an ISO or EDAT, build an ISO, split a file, pull
+/// symbols, verify a game folder, edit an SFB, view a registry, create a
+/// PS3_EXTRA tree.
+///
+/// Left fill-only: pages whose buttons pick between different jobs (PS3
+/// Liberator's modes, PS2 Classics Crypt, Web Debugger, PS1 Mem Card Manager,
+/// BdEmu Partition Tool, lastGAME Customizer, RetroXMB Creator, Game Settings,
+/// Games Database), pages that need an address or an output name a drop cannot
+/// supply (FTP Client, FTP Data Sync, NET Server, Cover Uploader, mmTM Theme
+/// Install, PBP Packer, XMB XML Generator), and the SFO editor, whose buttons
+/// do their own file work.
+fn panel_runs_on_drop(func: &str) -> bool {
+    matches!(
+        func,
+        "eboot_resign"
+            | "eboot_decrypt"
+            | "eboot_fw_resign"
+            | "eboot_info"
+            | "eboot_string_patch"
+            | "pkg_extract"
+            | "pkg_contentid"
+            | "iso_inspect"
+            | "iso_build"
+            | "file_split"
+            | "edat_inspect"
+            | "get_symbols"
+            | "game_integrity"
+            | "sfb_edit"
+            | "registry_read"
+            | "create_ps3_extra"
+    )
 }
 
 /// Consumes the run a drop armed. Returns true when this frame starts the tool.
 ///
 /// One shot whether or not it fires: a drop that could not start - the tool is
-/// still working, or this page has no Run to press - is spent here, so it can
-/// never fire late against a form the reader has since changed. The flag is
-/// cleared before the check for that reason, not after it.
+/// still working, or this page cannot start from a drop - is spent here, so it
+/// can never fire late against a form the reader has since changed. The flag
+/// is cleared before the check for that reason, not after it.
 fn take_autostart(runner: &mut ToolRunner, is_running: bool, can_run: bool) -> bool {
     if !runner.autostart {
         return false;
@@ -8790,9 +8842,9 @@ fn drop_fill_runner(runner: &mut ToolRunner, path: &std::path::Path) -> Option<S
             st.set_text(id, &text);
         }
     }
-    // The path is in the field, so the next frame runs the tool. Panels that
-    // ship their own action button are excluded: those buttons mean different
-    // things, and picking one on the reader's behalf is not a drop landing.
+    // The path is in the field, so the next frame runs the tool. Panel pages
+    // whose action button is the tool's one action on this path arm the run
+    // too; pages whose buttons pick between different jobs stay fill-only.
     runner.autostart = drop_runs(runner);
     None
 }
@@ -9795,23 +9847,40 @@ mod drop_tests {
     }
 
     #[test]
-    fn a_drop_does_not_arm_a_page_whose_own_buttons_run_it() {
-        // Eboot Decrypter ships Extract / Extract / Decrypt. Picking one on the
-        // reader's behalf would be the drop guessing, so it only fills the box.
+    fn a_drop_arms_the_eboot_decrypter() {
+        // The panel's Decrypt > button is the tool's one action on a dropped
+        // EBOOT.BIN, so the drop presses it for the reader: the path lands in
+        // the input box and the decrypt starts on the next frame.
         let t = all_tools()
             .into_iter()
             .find(|t| t.name == "Eboot Decrypter")
             .expect("Eboot Decrypter");
         let mut r = ToolRunner::new(&t);
-        assert!(!drop_runs(&r), "a button-driven panel must not autostart");
+        assert!(drop_runs(&r), "Eboot Decrypter runs from a drop");
         let _ = drop_fill_runner(&mut r, std::path::Path::new("C:/tmp/EBOOT.BIN"));
+        assert!(r.autostart, "the drop did not arm the decrypt");
+        let can_run = drop_runs(&r);
+        assert!(take_autostart(&mut r, false, can_run), "the decrypt did not start");
+    }
+
+    #[test]
+    fn a_drop_does_not_arm_a_panel_whose_buttons_pick_the_job() {
+        // PS1 Mem Card Manager ships New / Delete / Save As... - the buttons
+        // are different jobs, so a drop only fills the box and waits.
+        let t = all_tools()
+            .into_iter()
+            .find(|t| t.name == "PS1 Mem Card Manager")
+            .expect("PS1 Mem Card Manager");
+        let mut r = ToolRunner::new(&t);
+        assert!(!drop_runs(&r), "a multi-job panel must not autostart");
+        let _ = drop_fill_runner(&mut r, std::path::Path::new("C:/tmp/card.mcr"));
         assert!(!r.autostart);
     }
 
     #[test]
-    fn the_run_button_and_the_drop_autostart_agree_on_every_tool() {
-        // Two predicates that answer the same question drift apart quietly. This
-        // pins them together: whatever shows a Run button is what a drop runs.
+    fn every_run_button_page_runs_on_drop() {
+        // The Run button and the drop still answer the same question on the
+        // pages that draw one: whatever shows Run is what a drop starts.
         for t in all_tools() {
             let r = ToolRunner::new(&t);
             let spec = panels::panel_for(&t.name);
@@ -9822,10 +9891,79 @@ mod drop_tests {
             let run_button = t.native_func != "sfo_editor_panel" && !panel_drives;
             assert_eq!(
                 run_button,
-                drop_runs(&r),
-                "{} disagrees about whether it runs itself",
+                r.run_button,
+                "{} cached the wrong Run-button answer",
                 t.name
             );
+            if run_button {
+                assert!(
+                    drop_runs(&r),
+                    "{} shows a Run button but its drop does not run",
+                    t.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_drop_autostart_covers_the_eboot_family_and_the_single_action_panels() {
+        // Panel pages that ship their own action button start on a drop where
+        // that button is the tool's one action on the dropped path.
+        for name in [
+            "Eboot Decrypter",
+            "Eboot Resigner",
+            "Eboot Firmware Resigner",
+            "Eboot Info",
+            "Eboot String Patcher",
+            "PS3 Package GUI",
+            "PKG ContentID",
+            "ISO Inspector",
+            "genPS3ISO GUI",
+            "PSISO Tool",
+            "File Splitter",
+            "EDAT NPD Inspector",
+            "Get Symbols",
+            "Game Integrity",
+            "Disc SFB Editor",
+            "Registry Editor",
+            "Create PS3_EXTRA",
+        ] {
+            let t = all_tools()
+                .into_iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("{} is not a tool in this build", name));
+            let r = ToolRunner::new(&t);
+            assert!(r.panel.is_some(), "{} has no panel", name);
+            assert!(drop_runs(&r), "{} must run on drop", name);
+        }
+
+        // Pages whose buttons pick between different jobs, need an address or an
+        // output name a drop cannot give, or do their own file work stay
+        // fill-only.
+        for name in [
+            "SFO Editor",
+            "PS3 Liberator",
+            "PS2 Classics Crypt",
+            "PS1 Mem Card Manager",
+            "Web Debugger",
+            "Game Settings",
+            "lastGAME Customizer",
+            "FTP Client",
+            "FTP Data Sync",
+            "NET Server",
+            "Cover Uploader",
+            "mmTM Theme Install",
+            "PBP Packer",
+            "XMB XML Generator",
+            "RetroXMB Creator",
+            "BdEmu Partition Tool",
+        ] {
+            let t = all_tools()
+                .into_iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("{} is not a tool in this build", name));
+            let r = ToolRunner::new(&t);
+            assert!(!drop_runs(&r), "{} must stay fill-only on a drop", name);
         }
     }
 
@@ -9859,25 +9997,29 @@ mod drop_tests {
     }
 
     #[test]
-    fn a_drop_on_a_page_with_no_run_button_does_not_start_anything() {
+    fn a_drop_on_a_fill_only_page_does_not_start_anything() {
         let t = all_tools()
             .into_iter()
-            .find(|t| t.name == "Eboot Decrypter")
-            .expect("Eboot Decrypter");
+            .find(|t| t.name == "PS1 Mem Card Manager")
+            .expect("PS1 Mem Card Manager");
         let mut r = ToolRunner::new(&t);
         let can_run = drop_runs(&r);
+        assert!(!can_run, "a fill-only panel never runs from a drop");
+        let _ = drop_fill_runner(&mut r, std::path::Path::new("C:/tmp/card.mcr"));
         assert!(!take_autostart(&mut r, false, can_run));
     }
 
     #[test]
     fn a_page_that_autostarts_says_so_under_the_drop() {
-        let t = all_tools()
-            .into_iter()
-            .find(|t| t.name == "RIF to RAP")
-            .expect("RIF to RAP");
-        let r = ToolRunner::new(&t);
-        let (_, sub) = drop_banner_text(&r).expect("banner");
-        assert!(sub.contains("runs"), "{sub}");
+        for name in ["RIF to RAP", "Eboot Decrypter"] {
+            let t = all_tools()
+                .into_iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("{} is not a tool in this build", name));
+            let r = ToolRunner::new(&t);
+            let (_, sub) = drop_banner_text(&r).expect("banner");
+            assert!(sub.contains("runs"), "{name}: {sub}");
+        }
     }
 
     #[test]
