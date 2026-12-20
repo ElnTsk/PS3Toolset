@@ -4,6 +4,25 @@ Versions follow `MAJOR.MINOR.PATCH`, with `-beta` on a build that has not been
 through a release cycle yet. `version.txt` is the shipped truth; the feed the
 toolset reads names the same string.
 
+## v1.0.5-beta
+
+Themes for the whole window and twelve interface languages.
+
+- Settings has three tabs: General, Language and Credits. Credits stays on the
+  far right.
+- Language tab: English (default), Espanol (Espana), Espanol (Mexico),
+  Portugues (Brasil), Portugues (Portugal), Nederlands, Norsk, Svenska, Dansk,
+  Chinese, Japanese and Korean. Applies immediately and is saved to
+  `%APPDATA%\PS3AIO\language.txt`. Tool names, panel controls and tool output
+  stay in English.
+- Themes now repaint the whole shell - page, sidebar, cards, inputs, buttons,
+  borders and the output console - not only the accent. Text stays white and
+  tool Launch buttons keep their own colours.
+- Nine new darker hues: Navy, Teal, Emerald, Crimson, Amber, Royal, Magenta,
+  Bronze, Indigo; plus AMOLED with pure black surfaces and a silver accent.
+- CJK glyphs are read from the Windows font folder at runtime; nothing extra is
+  embedded in the exe.
+
 ## v1.0.4-beta
 
 Drop a file and the tool runs.

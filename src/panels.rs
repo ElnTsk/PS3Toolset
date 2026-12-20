@@ -5,7 +5,7 @@
 // transcribe the original's control list and the renderer draws it.
 
 use crate::ps3lib;
-use crate::{accent, bg, border, card, raised};
+use crate::{accent, accent_text, bg, border, card, ink_on_accent, raised};
 use std::collections::HashMap;
 use std::path::Path as FsPath;
 
@@ -820,11 +820,11 @@ fn draw_item_w(ui: &mut egui::Ui, item: &Item, st: &mut PanelState, w_hint: Opti
             let b = if primary {
                 egui::Button::new(
                     egui::RichText::new(*t)
-                        .color(egui::Color32::from_rgb(8, 13, 24))
+                        .color(ink_on_accent())
                         .size(12.5)
                         .strong(),
                 )
-                .fill(crate::accent())
+                .fill(accent())
                 .stroke(egui::Stroke::NONE)
                 .corner_radius(5)
             } else {
@@ -1010,7 +1010,7 @@ pub fn show_panel(ui: &mut egui::Ui, spec: &PanelSpec, st: &mut PanelState) {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.label(
             egui::RichText::new("PS3")
-                .color(crate::accent())
+                .color(accent_text())
                 .size(17.0)
                 .strong(),
         );

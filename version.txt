@@ -21,5 +21,5 @@
 # name the same version, and `publish.ps1` writes both from here for exactly
 # that reason.
 
-version=1.0.4-beta
-notes=Drop a file and the tool runs: the path lands in the first empty input and the work starts on release.
+version=1.0.5-beta
+notes=Whole-window themes - 16 colours including AMOLED - and 12 interface languages.

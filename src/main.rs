@@ -70,10 +70,28 @@ fn accent_hover_bg() -> egui::Color32 {
     mix_rgb(accent(), deep(), 0.12)
 }
 
-/// Text drawn on an accent fill. Dark for every theme, because the accents are
-/// all bright (yellow and orange would be unreadable with white on them).
-fn ink_on_accent() -> egui::Color32 {
-    egui::Color32::from_rgb(8, 13, 24)
+/// Text drawn on an accent fill: dark on bright accents (yellow, orange and
+/// the rest), white on a dark one (AMOLED's black accent).
+fn ink_for(c: egui::Color32) -> egui::Color32 {
+    let luma = 299 * c.r() as u32 + 587 * c.g() as u32 + 114 * c.b() as u32;
+    if luma > 140_000 {
+        egui::Color32::from_rgb(8, 13, 24)
+    } else {
+        egui::Color32::from_rgb(241, 245, 249)
+    }
+}
+
+pub(crate) fn ink_on_accent() -> egui::Color32 {
+    ink_for(accent())
+}
+
+/// The accent when it is drawn as text, a line or an edge rather than a fill.
+/// A near-black accent (AMOLED) would vanish on the black surfaces, so those
+/// uses fall back to the theme's soft accent.
+pub(crate) fn accent_text() -> egui::Color32 {
+    let c = accent();
+    let luma = 299 * c.r() as u32 + 587 * c.g() as u32 + 114 * c.b() as u32;
+    if luma > 90_000 { c } else { soft_accent() }
 }
 
 struct Theme {
@@ -109,7 +127,7 @@ const THEMES: &[Theme] = &[
     Theme { name: "Magenta", accent: egui::Color32::from_rgb(162, 28, 175), soft: egui::Color32::from_rgb(217, 70, 239), bg: egui::Color32::from_rgb(17, 10, 24), card: egui::Color32::from_rgb(32, 24, 47), raised: egui::Color32::from_rgb(41, 31, 60), border: egui::Color32::from_rgb(70, 56, 94), deep: egui::Color32::from_rgb(9, 5, 15) },
     Theme { name: "Bronze", accent: egui::Color32::from_rgb(146, 99, 52), soft: egui::Color32::from_rgb(200, 150, 100), bg: egui::Color32::from_rgb(16, 15, 15), card: egui::Color32::from_rgb(30, 31, 35), raised: egui::Color32::from_rgb(39, 39, 45), border: egui::Color32::from_rgb(67, 67, 74), deep: egui::Color32::from_rgb(8, 8, 9) },
     Theme { name: "Indigo", accent: egui::Color32::from_rgb(79, 70, 229), soft: egui::Color32::from_rgb(129, 140, 248), bg: egui::Color32::from_rgb(11, 13, 28), card: egui::Color32::from_rgb(23, 28, 53), raised: egui::Color32::from_rgb(31, 36, 66), border: egui::Color32::from_rgb(56, 62, 102), deep: egui::Color32::from_rgb(5, 7, 17) },
-    Theme { name: "AMOLED", accent: egui::Color32::from_rgb(226, 232, 240), soft: egui::Color32::from_rgb(248, 250, 252), bg: egui::Color32::from_rgb(0, 0, 0), card: egui::Color32::from_rgb(8, 8, 8), raised: egui::Color32::from_rgb(16, 16, 16), border: egui::Color32::from_rgb(40, 40, 40), deep: egui::Color32::from_rgb(0, 0, 0) },
+    Theme { name: "AMOLED", accent: egui::Color32::from_rgb(32, 32, 32), soft: egui::Color32::from_rgb(226, 232, 240), bg: egui::Color32::from_rgb(0, 0, 0), card: egui::Color32::from_rgb(8, 8, 8), raised: egui::Color32::from_rgb(16, 16, 16), border: egui::Color32::from_rgb(40, 40, 40), deep: egui::Color32::from_rgb(0, 0, 0) },
 ];
 
 static BG_RGB: std::sync::atomic::AtomicU32 =
@@ -692,7 +710,7 @@ impl ToolRunner {
         if identity_required(&func) && self.identity.is_none() {
             *lock_runner(&running, "running") = false;
             *lock_runner(&output, "output") = "[Blocked] The PS3 Liberator runs as your console.\n\
-                 Set the console keys first: sidebar, bottom, \"Console keys...\".\n"
+                 Set the EID root key and PSN ID first: Settings, General, \"Set root key and PSN ID...\".\n"
                 .to_string();
             return;
         }
@@ -2982,6 +3000,29 @@ struct Release {
 /// open the app to do. The build-level detail lives in the work notes.
 const CHANGELOG: &[Release] = &[
     Release {
+        version: "v1.0.5 Beta",
+        lede: "A Settings window that fits the toolset: pick the language you read \
+               and the colour the whole window is drawn in.",
+        groups: &[
+            (
+                "Language",
+                &[
+                    "Settings has a new Language tab between General and Credits: English, Espanol (Espana), Espanol (Mexico), Portugues (Brasil), Portugues (Portugal), Nederlands, Norsk, Svenska, Dansk, Chinese, Japanese and Korean.",
+                    "Click a language and the window switches immediately: the sidebar, the Settings window, the File types page, the buttons and the drop hints follow. Tool names, panel controls and tool output stay in English, because they are the original tools' own words.",
+                    "The pick is saved with your profile and comes back on the next launch.",
+                ],
+            ),
+            (
+                "Themes",
+                &[
+                    "Themes now repaint the whole window, not just the accent: page, sidebar, cards, inputs, buttons, borders and the output box all follow the colour you pick. Text stays white, and the Launch button on each tool card keeps its own colour.",
+                    "Nine new darker colours: Navy, Teal, Emerald, Crimson, Amber, Royal, Magenta, Bronze and Indigo - the deep end of each hue rather than neon.",
+                    "AMOLED theme: pure black surfaces for OLED screens, with a silver accent.",
+                ],
+            ),
+        ],
+    },
+    Release {
         version: "v1.0.4 Beta",
         lede: "Drop a file and the tool runs. The path lands in the first empty \
                input and the work starts on release, so a one-file job is one \
@@ -3730,7 +3771,7 @@ impl App {
         painter.rect_stroke(
             screen.shrink(8.0),
             8.0,
-            egui::Stroke::new(2.0, accent()),
+            egui::Stroke::new(2.0, accent_text()),
             egui::StrokeKind::Inside,
         );
         painter.text(
@@ -3960,7 +4001,7 @@ impl App {
                 let btn = ui.add(
                     egui::Button::new(
                         egui::RichText::new(theme_label(ix))
-                            .color(ink_on_accent())
+                            .color(ink_for(theme.accent))
                             .size(12.0)
                             .strong(),
                     )
@@ -3968,7 +4009,7 @@ impl App {
                     .stroke(if selected {
                         egui::Stroke::new(2.0, egui::Color32::WHITE)
                     } else {
-                        egui::Stroke::NONE
+                        egui::Stroke::new(1.0, border())
                     })
                     .rounding(6.0)
                     .min_size(egui::vec2(76.0, 26.0)),
@@ -4127,7 +4168,7 @@ impl App {
         let muted = egui::Color32::from_rgb(100, 116, 139);
         let body = egui::Color32::from_rgb(148, 163, 184);
         let good = egui::Color32::from_rgb(134, 239, 172);
-        let cyan = accent();
+        let cyan = accent_text();
 
         let live = assoc::is_installed();
         let stale = assoc::is_stale();
@@ -4336,7 +4377,7 @@ impl App {
     fn data_files_ui(&mut self, ui: &mut egui::Ui) {
         let muted = egui::Color32::from_rgb(100, 116, 139);
         let body = egui::Color32::from_rgb(148, 163, 184);
-        let cyan = accent();
+        let cyan = accent_text();
         settings_heading(ui, lang::tr(lang::HEADING_TWO_FILES));
         ui.label(
             egui::RichText::new(
@@ -4494,7 +4535,7 @@ impl App {
                         .fill(card())
                         .stroke(egui::Stroke::new(
                             1.0,
-                            with_alpha(accent(), 110),
+                            with_alpha(accent_text(), 110),
                         ))
                         .corner_radius(egui::CornerRadius::same(10))
                         .inner_margin(egui::Margin::symmetric(22, 20))
@@ -4526,7 +4567,7 @@ impl App {
                                             ui.label(
                                                 egui::RichText::new("release to load it")
                                                     .size(11.0)
-                                                    .color(accent()),
+                                                    .color(accent_text()),
                                             );
                                         } else if self.identity_form.key_file.is_none() {
                                             ui.label(
@@ -4542,7 +4583,7 @@ impl App {
                             let (well_fill, well_stroke) = if hovering {
                                 (
                                     accent_dark(),
-                                    accent(),
+                                    accent_text(),
                                 )
                             } else if self.identity_form.key_file.is_some() {
                                 (
@@ -5323,7 +5364,7 @@ impl eframe::App for App {
                                     raised()
                                 })
                                 .stroke(if selected {
-                                    egui::Stroke::NONE
+                                    egui::Stroke::new(1.0, border())
                                 } else {
                                     egui::Stroke::new(1.0, border())
                                 })
@@ -6846,7 +6887,7 @@ fn hex_parse_offset(s: &str) -> Option<usize> {
 
 fn hex_editor_ui(ui: &mut egui::Ui) {
     let mut st = HEX_STATE.lock().unwrap();
-    let cyan = accent();
+    let cyan = accent_text();
     let dim = egui::Color32::from_rgb(148, 163, 184);
 
     hex_seed_from_env(&mut st);
@@ -8195,7 +8236,7 @@ fn target_hint(t: crate::inspect::Target) -> &'static str {
 /// run past the end of the file is simply not shown.
 fn hex_inspector_ui(ui: &mut egui::Ui, st: &mut HexState) {
     let dim = egui::Color32::from_rgb(148, 163, 184);
-    let cyan = accent();
+    let cyan = accent_text();
     let label_c = egui::Color32::from_rgb(100, 116, 139);
 
     ui.add_space(4.0);
@@ -8571,7 +8612,7 @@ fn show_runner_mode(
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(
                 egui::RichText::new("PS3")
-                    .color(accent())
+                    .color(accent_text())
                     .size(17.0)
                     .strong(),
             );
@@ -8635,7 +8676,7 @@ fn show_runner_mode(
         if is_running {
             ui.spinner();
             let pct = *lock_runner(&runner.progress, "progress");
-            ui.label(egui::RichText::new(format!("{}%", pct)).color(accent()));
+            ui.label(egui::RichText::new(format!("{}%", pct)).color(accent_text()));
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -8964,7 +9005,7 @@ fn drop_zone(ui: &mut egui::Ui, runner: &ToolRunner) {
     let (fill, edge, weight) = if hovering {
         (
             accent_hover_bg(),
-            accent(),
+            accent_text(),
             1.5,
         )
     } else {
@@ -9024,7 +9065,7 @@ fn hex_drop_zone(ui: &mut egui::Ui, dim: egui::Color32) {
     painter.rect_stroke(
         rect,
         10.0,
-        egui::Stroke::new(1.5, with_alpha(accent(), 190)),
+        egui::Stroke::new(1.5, with_alpha(accent_text(), 190)),
         egui::StrokeKind::Inside,
     );
     painter.text(
@@ -10569,7 +10610,7 @@ mod drop_tests {
         // same output a reader sees when they skip the prompt and then hit Run.
         let out = lock_runner(&r.output, "output").clone();
         assert!(out.contains("Blocked"), "{out}");
-        assert!(out.contains("Console keys"), "{out}");
+        assert!(out.contains("root key"), "{out}");
         assert!(!*lock_runner(&r.running, "running"), "nothing is left spinning");
     }
 
