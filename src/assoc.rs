@@ -44,6 +44,7 @@ pub struct Kind {
 pub const KINDS: &[Kind] = &[
     Kind { ext: "pkg",         label: "PS3 Package",            tool: "PKG Viewer",          ours: false },
     Kind { ext: "self",        label: "PS3 SELF executable",    tool: "Eboot Info",          ours: false },
+    Kind { ext: "bin",         label: "PS3 EBOOT.BIN",          tool: "Eboot Info",          ours: false },
     Kind { ext: "sprx",        label: "PS3 SPRX module",        tool: "Eboot Info",          ours: false },
     Kind { ext: "elf",         label: "PS3 / PPE ELF",          tool: "Eboot Info",          ours: false },
     Kind { ext: "sfo",         label: "PARAM.SFO",              tool: "SFO Editor",          ours: false },
@@ -330,13 +331,15 @@ fn target_for(exe: &Path) -> Target {
 }
 
 /// DefaultIcon value for one extension. `.pkg` uses icon resource 2 in the exe
-/// (the package-box logo) and `.self` resource 3 (the EBOOT logo) via the
-/// negative-index form `<exe>,-N`; every other extension keeps the exe's main
-/// icon. Resource IDs are assigned in build.rs (`2 ICON pkg.ico`, `3 ICON self.ico`).
+/// (the package-box logo), `.self` resource 3 (the database logo) and `.bin`
+/// resource 4 (the EBOOT.BIN file logo) via the negative-index form `<exe>,-N`;
+/// every other extension keeps the exe's main icon. Resource IDs are assigned
+/// in build.rs (`2 ICON pkg.ico`, `3 ICON self.ico`, `4 ICON eboot.ico`).
 fn icon_for(exe_text: &str, ext: &str) -> String {
     match ext {
         "pkg" => format!("{},-2", exe_text),
         "self" => format!("{},-3", exe_text),
+        "bin" => format!("{},-4", exe_text),
         _ => exe_text.to_string(),
     }
 }
