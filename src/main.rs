@@ -476,22 +476,32 @@ fn window_title() -> String {
 
 /// The window icon, as raw RGBA baked at build time.
 ///
-/// `assets/icon-256.rgba` is the same artwork as the `assets/app.ico` the PE
-/// carries, flattened so that setting the icon costs no image decoder. Pulling
-/// a dependency in to read a PNG at startup would be 40 KB of code for a file
-/// that never changes; `include_bytes!` is a link, not a decode.
+/// The window icon: `assets/icon-256.rgba` (same artwork as `assets/app.ico`)
+/// deflated with zlib into `assets/icon-256.z` - 262 KB of raw pixels packs to
+/// ~67 KB, and flate2 is already linked for the PKG code. Inflated once at
+/// startup; no image decoder involved.
 ///
 /// Non-Windows targets ignore this - the builder is Windows-only, where the
 /// taskbar is the only thing that reads it.
-const ICON_RGBA: &[u8] = include_bytes!("../assets/icon-256.rgba");
+const ICON_RGBA_Z: &[u8] = include_bytes!("../assets/icon-256.z");
 
-/// Side length of `ICON_RGBA`. Asserted against the blob length in a test, so a
-/// regenerated icon at a different size cannot silently shear the image.
+/// Side length of the inflated icon. Asserted against the decoded length in a
+/// test, so a regenerated icon at a different size cannot silently shear the
+/// image.
 const ICON_SIDE: u32 = 256;
+
+fn icon_rgba() -> Vec<u8> {
+    use std::io::Read;
+    let mut out = Vec::with_capacity((ICON_SIDE * ICON_SIDE * 4) as usize);
+    flate2::read::ZlibDecoder::new(ICON_RGBA_Z)
+        .read_to_end(&mut out)
+        .expect("icon-256.z is a zlib stream of 256x256 RGBA");
+    out
+}
 
 fn window_icon() -> egui::IconData {
     egui::IconData {
-        rgba: ICON_RGBA.to_vec(),
+        rgba: icon_rgba(),
         width: ICON_SIDE,
         height: ICON_SIDE,
     }
@@ -536,33 +546,43 @@ fn apply_theme_style(ctx: &egui::Context) {
 
 fn setup_fonts(ctx: &egui::Context) {
     apply_theme_style(ctx);
-    add_cjk_fonts(ctx);
+    load_system_fonts(ctx);
 }
 
-/// egui's bundled faces carry no CJK glyphs. Windows ships them, so the
-/// Chinese, Japanese and Korean faces are read from the system font folder at
-/// runtime and appended as fallbacks - nothing embedded, so the exe does not
-/// grow. Latin text keeps the default face; missing font files are skipped.
-fn add_cjk_fonts(ctx: &egui::Context) {
+/// This build embeds no fonts (egui's default_fonts is off - it saves ~2 MB).
+/// Faces are read from the Windows font folder at startup: Segoe UI for Latin
+/// proportional text, Consolas for monospace, Segoe UI Symbol for symbols and
+/// arrows, then the Chinese, Japanese and Korean faces as fallbacks. Missing
+/// files are skipped; a machine with none of them just renders boxes.
+fn load_system_fonts(ctx: &egui::Context) {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
     let dir = std::path::Path::new(&windir).join("Fonts");
-    let candidates: [(&str, &str); 3] = [
-        ("cjk_sc", "msyh.ttc"),
-        ("cjk_jp", "msgothic.ttc"),
-        ("cjk_kr", "malgun.ttf"),
-    ];
     let mut fonts = egui::FontDefinitions::default();
-    let mut added = false;
-    for (name, file) in candidates {
+    let mut any = false;
+    // (key, file, proportional, monospace) - order matters: first is primary.
+    let faces: [(&str, &str, bool, bool); 8] = [
+        ("ui_prop", "segoeui.ttf", true, false),
+        ("ui_prop2", "arial.ttf", true, false),
+        ("ui_mono", "consola.ttf", false, true),
+        ("ui_mono2", "cour.ttf", false, true),
+        ("ui_sym", "seguisym.ttf", true, true),
+        ("cjk_sc", "msyh.ttc", true, true),
+        ("cjk_jp", "msgothic.ttc", true, true),
+        ("cjk_kr", "malgun.ttf", true, true),
+    ];
+    for (name, file, prop, mono) in faces {
         if let Ok(bytes) = std::fs::read(dir.join(file)) {
             fonts.font_data.insert(name.to_string(), egui::FontData::from_owned(bytes).into());
-            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts.families.entry(fam).or_default().push(name.to_string());
+            if prop {
+                fonts.families.entry(egui::FontFamily::Proportional).or_default().push(name.to_string());
             }
-            added = true;
+            if mono {
+                fonts.families.entry(egui::FontFamily::Monospace).or_default().push(name.to_string());
+            }
+            any = true;
         }
     }
-    if added {
+    if any {
         ctx.set_fonts(fonts);
     }
 }
@@ -9714,14 +9734,19 @@ mod credit_tests {
         // what is actually in the binary. If they disagree egui reads the
         // pixels at the wrong stride and the icon comes out sheared, which is
         // the kind of thing that ships because nobody looks at the title bar.
-        assert_eq!(
-            ICON_RGBA.len(),
-            (ICON_SIDE as usize) * (ICON_SIDE as usize) * 4,
-            "assets/icon-256.rgba is not {ICON_SIDE}x{ICON_SIDE} RGBA"
-        );
         let icon = window_icon();
+        assert_eq!(
+            icon.rgba.len(),
+            (ICON_SIDE as usize) * (ICON_SIDE as usize) * 4,
+            "assets/icon-256.z does not inflate to {ICON_SIDE}x{ICON_SIDE} RGBA"
+        );
         assert_eq!(icon.width, ICON_SIDE);
         assert_eq!(icon.height, ICON_SIDE);
+        // The inflated icon equals the raw source asset when it is on hand.
+        let raw = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join("icon-256.rgba");
+        if let Ok(raw) = std::fs::read(raw) {
+            assert_eq!(icon.rgba, raw, "icon-256.z and icon-256.rgba diverged");
+        }
     }
 
     #[test]

@@ -21,6 +21,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/app.ico");
     println!("cargo:rerun-if-changed=assets/icon-256.rgba");
+    println!("cargo:rerun-if-changed=assets/icon-256.z");
 
     // Nothing to embed off Windows, and windres does not exist there anyway.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {

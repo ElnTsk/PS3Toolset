@@ -4,12 +4,14 @@ version = "1.0.5-beta"
 edition = "2021"
 
 [dependencies]
-eframe = "0.31"
-egui = "0.31"
+# No default features: no bundled fonts (read from the Windows font folder at
+# startup instead - saves ~2 MB), no accessibility tree. glow is the renderer.
+eframe = { version = "0.31", default-features = false, features = ["glow"] }
+egui = { version = "0.31", default-features = false }
 sha1 = "0.10"
 sha2 = "0.10"
 aes = "0.8"
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 zlib-rs = "0.6"
 walkdir = "2"
 rfd = "0.15"
@@ -20,7 +22,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 windows-sys = { version = "0.59", features = ["Win32_Networking_WinHttp"] }
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = true
 # `debuginfo`, not `true`. A full strip on this target removes the unwind and
 # TLS directories as well as the symbols, and the result faults at startup
@@ -28,3 +30,5 @@ lto = true
 # those directories alone is the size win without the crash.
 strip = "debuginfo"
 codegen-units = 1
+# Abort on panic instead of unwinding: no unwind tables, smaller and faster.
+panic = "abort"
