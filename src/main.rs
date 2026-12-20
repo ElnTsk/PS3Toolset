@@ -3730,6 +3730,7 @@ impl App {
             self.open_runner =
                 Some(ToolRunner::new(&tool).with_identity(self.identity.clone()));
             self.show_whats_new = false;
+            self.show_settings = false;
             if let Some(first) = dropped.first() {
                 let _ = hex_load_file(first);
             }
@@ -3887,6 +3888,7 @@ impl App {
     fn show_tool(&mut self, tool: &ToolDef) {
         self.open_runner = Some(ToolRunner::new(tool).with_identity(self.identity.clone()));
         self.show_whats_new = false;
+        self.show_settings = false;
         if let Some(i) = self.categories.iter().position(|c| *c == tool.category) {
             self.selected_category = i;
         }
@@ -4077,6 +4079,71 @@ impl App {
             .clicked()
         {
             self.identity_prompt = true;
+        }
+    }
+
+    /// Settings as a full page (same shape as What's New): heading, the three
+    /// tabs General | Language | Credits, a rule, then the selected tab body in
+    /// a scroll area that fills the window.
+    fn settings_page_ui(&mut self, ui: &mut egui::Ui) {
+        let ink = egui::Color32::from_rgb(241, 245, 249);
+        ui.heading(egui::RichText::new(lang::tr(lang::SETTINGS)).color(ink).size(26.0));
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for tab in SettingsTab::ALL {
+                let selected = self.settings_tab == tab;
+                let btn = ui.add(
+                    egui::Button::new(
+                        egui::RichText::new(tab.label())
+                            .color(if selected {
+                                ink_on_accent()
+                            } else {
+                                egui::Color32::from_rgb(226, 232, 240)
+                            })
+                            .size(13.0)
+                            .strong(),
+                    )
+                    .fill(if selected {
+                        accent()
+                    } else {
+                        raised()
+                    })
+                    .stroke(egui::Stroke::new(1.0, border()))
+                    .rounding(7.0)
+                    .min_size(egui::vec2(104.0, 32.0)),
+                );
+                if btn.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if btn.clicked() {
+                    self.settings_tab = tab;
+                }
+            }
+        });
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(8.0);
+        let ctx = ui.ctx().clone();
+        match self.settings_tab {
+            SettingsTab::General => {
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_general_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.settings_general_ui(ui, &ctx));
+            }
+            SettingsTab::Language => {
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_language_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.settings_language_ui(ui));
+            }
+            SettingsTab::Credits => {
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_credits_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.credits_ui(ui));
+            }
         }
     }
 
@@ -5219,6 +5286,7 @@ impl eframe::App for App {
                 );
                 if wn.clicked() {
                     self.show_whats_new = true;
+                    self.show_settings = false;
                     self.open_runner = None;
                 }
 
@@ -5264,15 +5332,20 @@ impl eframe::App for App {
                         // centred between the two visible ends.
                         let w = (ui.available_width() - 16.0).max(96.0);
                         let mut clicked = false;
+                        let set_selected = self.show_settings;
                         ui.vertical_centered(|ui| {
                             let settings = ui.add(
                                 egui::Button::new(
                                     egui::RichText::new(lang::tr(lang::SETTINGS_BTN))
-                                        .color(egui::Color32::from_rgb(226, 232, 240))
+                                        .color(if set_selected {
+                                            egui::Color32::WHITE
+                                        } else {
+                                            egui::Color32::from_rgb(226, 232, 240)
+                                        })
                                         .size(12.0)
                                         .strong(),
                                 )
-                                .fill(raised())
+                                .fill(if set_selected { card() } else { raised() })
                                 .rounding(6.0)
                                 .min_size(egui::vec2(w, 26.0)),
                             );
@@ -5283,6 +5356,8 @@ impl eframe::App for App {
                         });
                         if clicked {
                             self.show_settings = true;
+                            self.show_whats_new = false;
+                            self.open_runner = None;
                         }
                         ui.add_space(6.0);
                         ui.label(
@@ -5316,7 +5391,7 @@ impl eframe::App for App {
                                 .fill(if selected { card() } else { egui::Color32::TRANSPARENT })
                                 .min_size(egui::vec2(ui.available_width().max(120.0), 28.0))
                                 .corner_radius(6));
-                            if btn.clicked() { self.selected_category = i; self.open_runner = None; self.show_whats_new = false; }
+                            if btn.clicked() { self.selected_category = i; self.open_runner = None; self.show_whats_new = false; self.show_settings = false; }
                         }
                         ui.add_space(2.0);
                         continue;
@@ -5345,7 +5420,7 @@ impl eframe::App for App {
                                     .fill(if selected { card() } else { egui::Color32::TRANSPARENT })
                                     .min_size(egui::vec2(ui.available_width().max(120.0), 26.0))
                                     .corner_radius(6));
-                                if btn.clicked() { self.selected_category = i; self.open_runner = None; self.show_whats_new = false; }
+                                if btn.clicked() { self.selected_category = i; self.open_runner = None; self.show_whats_new = false; self.show_settings = false; }
                             }
                         }
                         ui.add_space(4.0);
@@ -5377,6 +5452,13 @@ impl eframe::App for App {
                     return;
                 }
 
+                // Settings is a page like What's New, not a floating window:
+                // same central panel, same margins, same heading weight.
+                if self.show_settings {
+                    self.settings_page_ui(ui);
+                    return;
+                }
+
                 let cat = self.categories[self.selected_category];
                 ui.heading(egui::RichText::new(cat).color(egui::Color32::from_rgb(241, 245, 249)).size(20.0));
                 ui.add_space(12.0);
@@ -5402,90 +5484,9 @@ impl eframe::App for App {
                 }
             });
 
-        // Settings window, opened from the sidebar footer. Build info, update
-        // status, console keys, the credits list and the File types page all
-        // live here, one tab each. Drawn after the central panel so it floats
-        // above whatever page is showing.
-        if self.show_settings {
-            let mut open = true;
-            egui::Window::new(egui::RichText::new(lang::tr(lang::SETTINGS)).size(19.0).strong())
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(true)
-                .default_width(620.0)
-                .default_height(560.0)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        for tab in SettingsTab::ALL {
-                            let selected = self.settings_tab == tab;
-                            let btn = ui.add(
-                                egui::Button::new(
-                                    egui::RichText::new(tab.label())
-                                        .color(if selected {
-                                            ink_on_accent()
-                                        } else {
-                                            egui::Color32::from_rgb(226, 232, 240)
-                                        })
-                                        .size(13.0)
-                                        .strong(),
-                                )
-                                .fill(if selected {
-                                    accent()
-                                } else {
-                                    raised()
-                                })
-                                .stroke(if selected {
-                                    egui::Stroke::new(1.0, border())
-                                } else {
-                                    egui::Stroke::new(1.0, border())
-                                })
-                                .rounding(7.0)
-                                .min_size(egui::vec2(88.0, 30.0)),
-                            );
-                            if btn.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if btn.clicked() {
-                                self.settings_tab = tab;
-                            }
-                        }
-                    });
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    // Same body height on every tab, so the window does not
-                    // jump when the reader switches between them.
-                    ui.set_min_height(470.0);
-                    match self.settings_tab {
-                        SettingsTab::General => {
-                            egui::ScrollArea::vertical()
-                                .id_salt("settings_general_scroll")
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| self.settings_general_ui(ui, ctx));
-                        }
-                        SettingsTab::Language => {
-                            egui::ScrollArea::vertical()
-                                .id_salt("settings_language_scroll")
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| self.settings_language_ui(ui));
-                        }
-                        SettingsTab::Credits => {
-                            egui::ScrollArea::vertical()
-                                .id_salt("settings_credits_scroll")
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| self.credits_ui(ui));
-                        }
-                    }
-                });
-            // Escape closes it like any other transient panel.
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                open = false;
-            }
-            if !open {
-                self.show_settings = false;
-            }
+        // Escape leaves the Settings page the way it used to close the window.
+        if self.show_settings && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_settings = false;
         }
 
         // Drop overlay, painted above everything else while a file is held over
