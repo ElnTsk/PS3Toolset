@@ -3682,9 +3682,8 @@ impl App {
     /// build lines, the console keys, the File types page and the update
     /// status (at the bottom) - on one scrollable page. Section titles use
     /// the same cyan as the credits section headers.
-    fn settings_general_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn settings_general_ui(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
         let muted = egui::Color32::from_rgb(100, 116, 139);
-        let section_col = soft_accent();
         ui.add_space(4.0);
         for line in [
             "Updated to Rust by <ElonTusk>".to_string(),
@@ -3697,54 +3696,42 @@ impl App {
         ] {
             ui.label(egui::RichText::new(line).color(muted).size(12.0));
         }
+        ui.add_space(10.0);
+        ui.separator();
         ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(6.0);
-        self.settings_theme_ui(ui);
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(6.0);
-        self.settings_keys_ui(ui);
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new("File types")
-                .color(section_col)
-                .size(13.0)
-                .strong(),
-        );
-        ui.add_space(2.0);
+        settings_heading(ui, "File types");
         self.file_types_ui(ui);
         ui.add_space(10.0);
         ui.separator();
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new("Updates")
-                .color(section_col)
-                .size(13.0)
-                .strong(),
-        );
-        ui.add_space(2.0);
-        self.settings_updates_ui(ui, ctx);
+        ui.add_space(8.0);
+        self.settings_keys_ui(ui);
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(8.0);
+        self.settings_theme_ui(ui);
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(8.0);
+        self.data_files_ui(ui);
     }
 
-    /// Settings -> Updates: the update status line. Checking is automatic (the
-    /// launch gate plus the 10-minute pinger), so a current build just reports
-    /// "Up to date". Outdated installs start the updater on click; Unreachable
-    /// re-polls now rather than waiting for the next ping.
-    fn settings_updates_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    /// The update status line, drawn at the top of the sidebar: checks are
+    /// automatic (the launch gate plus the 10-minute pinger), so a current
+    /// build just reads "Up to date" where anyone sees it without opening
+    /// Settings. Outdated installs start the updater on click; Unreachable
+    /// re-polls now rather than waiting for the next ping. Nothing is drawn
+    /// when checks are off (test build, headless, no-update-check runs).
+    fn update_status_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let muted = egui::Color32::from_rgb(100, 116, 139);
         let link_col = soft_accent();
         let good = egui::Color32::from_rgb(134, 239, 172);
-        ui.add_space(4.0);
         let status = self
             .update
             .as_ref()
             .and_then(|s| s.lock().ok())
             .map(|g| g.clone());
         let status_line = match &status {
-            None => Some(("Update checks are off in this run".to_string(), muted, false)),
+            None => None,
             Some(update::Status::Checking) => {
                 Some(("Checking for updates...".to_string(), muted, false))
             }
@@ -3764,7 +3751,7 @@ impl App {
             }
         };
         if let Some((text, color, clickable)) = status_line {
-            let label = egui::Label::new(egui::RichText::new(text).color(color).size(12.0));
+            let label = egui::Label::new(egui::RichText::new(text).color(color).size(11.0));
             if clickable {
                 let r = ui.add(label.sense(egui::Sense::click()));
                 if r.hovered() {
@@ -3799,7 +3786,7 @@ impl App {
             ui.label(
                 egui::RichText::new(note)
                     .color(egui::Color32::from_rgb(245, 158, 11))
-                    .size(11.0),
+                    .size(10.5),
             );
         }
     }
@@ -3808,13 +3795,8 @@ impl App {
     /// colour; the selected one carries a white ring. The pick is applied
     /// immediately and saved to %APPDATA%\PS3AIO\theme.txt.
     fn settings_theme_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            egui::RichText::new("Theme")
-                .color(soft_accent())
-                .size(13.0)
-                .strong(),
-        );
-        ui.add_space(4.0);
+        settings_heading(ui, "Theme");
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             for (ix, theme) in THEMES.iter().enumerate() {
@@ -3852,13 +3834,8 @@ impl App {
     fn settings_keys_ui(&mut self, ui: &mut egui::Ui) {
         let muted = egui::Color32::from_rgb(100, 116, 139);
         let good = egui::Color32::from_rgb(134, 239, 172);
-        ui.label(
-            egui::RichText::new("Console keys")
-                .color(soft_accent())
-                .size(13.0)
-                .strong(),
-        );
-        ui.add_space(4.0);
+        settings_heading(ui, "Console keys");
+        ui.add_space(2.0);
         let keys_text = match &self.identity {
             Some(id) => id.footer_line(),
             None => "Console keys not set".to_string(),
@@ -4150,15 +4127,16 @@ impl App {
             });
         }
 
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new("The two files you can edit")
-                .size(12.0)
-                .strong()
-                .color(egui::Color32::from_rgb(226, 232, 240)),
-        );
+    }
+
+    /// Settings -> General -> the rest of the File types page: the two files a
+    /// reader can edit, the Open folder button, the logs folder and the job
+    /// file note.
+    fn data_files_ui(&mut self, ui: &mut egui::Ui) {
+        let muted = egui::Color32::from_rgb(100, 116, 139);
+        let body = egui::Color32::from_rgb(148, 163, 184);
+        let cyan = accent();
+        settings_heading(ui, "The two files you can edit");
         ui.label(
             egui::RichText::new(
                 "Both are written on first launch and never overwritten. Delete one and the \
@@ -4890,7 +4868,10 @@ impl eframe::App for App {
             .exact_width(200.0)
             .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(15, 23, 42)).inner_margin(12.0))
             .show(ctx, |ui| {
-                ui.add_space(8.0);
+                ui.add_space(6.0);
+                // Update status above the title, where it is seen on launch.
+                self.update_status_ui(ui, ctx);
+                ui.add_space(6.0);
                 ui.heading(egui::RichText::new("PS3 All-in-One").color(egui::Color32::from_rgb(241, 245, 249)).size(22.0));
                 ui.label(egui::RichText::new(format!("Toolset {}", update::release_label())).color(egui::Color32::from_rgb(148, 163, 184)).size(12.0));
                 ui.add_space(10.0);
@@ -4961,29 +4942,30 @@ impl eframe::App for App {
                         // dark fill, light strong text. The centring needs a
                         // center-aligned child layout - a plain add() in this
                         // left-aligned column pins the text to the left edge.
-                        let w = ui.available_width().max(120.0);
+                        // Narrower than the column by 8 px a side: a
+                        // full-width button had its rounded ends tucked under
+                        // the sidebar's edge bars. vertical_centered keeps the
+                        // label centred inside the button and the button
+                        // centred between the two visible ends.
+                        let w = (ui.available_width() - 16.0).max(96.0);
                         let mut clicked = false;
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(w, 28.0),
-                            egui::Layout::top_down(egui::Align::Center),
-                            |ui| {
-                                let settings = ui.add(
-                                    egui::Button::new(
-                                        egui::RichText::new("Settings...")
-                                            .color(egui::Color32::from_rgb(226, 232, 240))
-                                            .size(12.0)
-                                            .strong(),
-                                    )
-                                    .fill(egui::Color32::from_rgb(22, 31, 48))
-                                    .rounding(6.0)
-                                    .min_size(egui::vec2(w, 28.0)),
-                                );
-                                if settings.hovered() {
-                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                clicked = settings.clicked();
-                            },
-                        );
+                        ui.vertical_centered(|ui| {
+                            let settings = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new("Settings...")
+                                        .color(egui::Color32::from_rgb(226, 232, 240))
+                                        .size(12.0)
+                                        .strong(),
+                                )
+                                .fill(egui::Color32::from_rgb(22, 31, 48))
+                                .rounding(6.0)
+                                .min_size(egui::vec2(w, 26.0)),
+                            );
+                            if settings.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            clicked = settings.clicked();
+                        });
                         if clicked {
                             self.show_settings = true;
                         }
@@ -5111,7 +5093,7 @@ impl eframe::App for App {
         // above whatever page is showing.
         if self.show_settings {
             let mut open = true;
-            egui::Window::new("Settings")
+            egui::Window::new(egui::RichText::new("Settings").size(19.0).strong())
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
@@ -5120,7 +5102,7 @@ impl eframe::App for App {
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         for tab in SettingsTab::ALL {
                             let selected = self.settings_tab == tab;
                             let btn = ui.add(
@@ -5129,22 +5111,23 @@ impl eframe::App for App {
                                         .color(if selected {
                                             ink_on_accent()
                                         } else {
-                                            egui::Color32::from_rgb(148, 163, 184)
+                                            egui::Color32::from_rgb(226, 232, 240)
                                         })
-                                        .size(12.0),
+                                        .size(13.0)
+                                        .strong(),
                                 )
                                 .fill(if selected {
                                     accent()
                                 } else {
-                                    egui::Color32::TRANSPARENT
+                                    egui::Color32::from_rgb(22, 31, 48)
                                 })
                                 .stroke(if selected {
                                     egui::Stroke::NONE
                                 } else {
                                     egui::Stroke::new(1.0, egui::Color32::from_rgb(51, 65, 85))
                                 })
-                                .rounding(5.0)
-                                .min_size(egui::vec2(0.0, 24.0)),
+                                .rounding(7.0)
+                                .min_size(egui::vec2(88.0, 30.0)),
                             );
                             if btn.hovered() {
                                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -5154,9 +5137,9 @@ impl eframe::App for App {
                             }
                         }
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     ui.separator();
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     // Same body height on every tab, so the window does not
                     // jump when the reader switches between them.
                     ui.set_min_height(470.0);
@@ -5334,6 +5317,19 @@ fn whats_new_page(ui: &mut egui::Ui, tool_count: usize) {
 }
 
 /// A small filled tag, used for the version / tool count / updater row.
+/// Section heading inside the Settings window: bigger than the body, bold,
+/// accent-tinted, so the page reads as a stack of titled sections instead of
+/// one run of sentences.
+fn settings_heading(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .color(soft_accent())
+            .size(15.0)
+            .strong(),
+    );
+    ui.add_space(2.0);
+}
+
 fn chip(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
     egui::Frame::NONE
         .fill(egui::Color32::from_rgb(30, 41, 59))
