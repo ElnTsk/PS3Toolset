@@ -329,6 +329,17 @@ fn target_for(exe: &Path) -> Target {
     }
 }
 
+/// DefaultIcon value for one extension. `.pkg` uses the second icon resource
+/// in the exe (the package-box logo) via the negative-index form
+/// `<exe>,-2`; every other extension keeps the exe's main icon.
+fn icon_for(exe_text: &str, ext: &str) -> String {
+    if ext == "pkg" {
+        format!("{},-2", exe_text)
+    } else {
+        exe_text.to_string()
+    }
+}
+
 /// What the registry holds for one extension, as the scan reads it.
 struct Live {
     /// `false` when `PS3AIO.<ext>` is not there - not registered for this type,
@@ -350,7 +361,7 @@ fn plan_repairs(want: &Target, mut read: impl FnMut(&str) -> Live) -> Vec<&'stat
         if !live.present {
             continue;
         }
-        if live.icon.as_deref() != Some(want.icon.as_str())
+        if live.icon.as_deref() != Some(icon_for(&want.icon, k.ext).as_str())
             || live.command.as_deref() != Some(want.command.as_str())
             || live.verb.as_deref() != Some(want.command.as_str())
         {
@@ -445,7 +456,7 @@ pub fn scan_and_repair(exe: &Path) -> Result<Vec<String>, String> {
     let mut fixed = Vec::new();
     for ext in &stale {
         let pid = progid(ext);
-        registry::set(&format!("{}\\DefaultIcon", pid), "", &want.icon);
+        registry::set(&format!("{}\\DefaultIcon", pid), "", &icon_for(&want.icon, ext));
         registry::set(&format!("{}\\shell\\open\\command", pid), "", &want.command);
         registry::set(
             &format!(
@@ -807,7 +818,7 @@ fn install_with(force: bool) -> Result<Vec<String>, String> {
     for k in KINDS {
         let pid = progid(k.ext);
         registry::set(&pid, "", k.label);
-        registry::set(&format!("{}\\DefaultIcon", pid), "", &exe_text);
+        registry::set(&format!("{}\\DefaultIcon", pid), "", &icon_for(&exe_text, k.ext));
         registry::set(&format!("{}\\shell\\open\\command", pid), "", &command);
 
         // Appears in "Open with → Choose another app" without taking the
@@ -1251,9 +1262,9 @@ mod tests {
         let there = target_for(Path::new("C:\\Other\\ps3_aio.exe"));
         assert_ne!(here.command, there.command);
 
-        let stale = plan_repairs(&here, |_| Live {
+        let stale = plan_repairs(&here, |ext| Live {
             present: true,
-            icon: Some(there.icon.clone()),
+            icon: Some(icon_for(&there.icon, ext)),
             command: Some(there.command.clone()),
             verb: Some(there.command.clone()),
         });
@@ -1270,9 +1281,9 @@ mod tests {
         let here = target_for(&exe_path());
         assert_eq!(here.command, registry::open_command());
 
-        let stale = plan_repairs(&here, |_| Live {
+        let stale = plan_repairs(&here, |ext| Live {
             present: true,
-            icon: Some(here.icon.clone()),
+            icon: Some(icon_for(&here.icon, ext)),
             command: Some(here.command.clone()),
             verb: Some(here.command.clone()),
         });
@@ -1296,7 +1307,7 @@ mod tests {
         // clean. The plan names one extension and nothing else follows it.
         let stale = plan_repairs(&here, |ext| Live {
             present: true,
-            icon: Some(if ext == "pkg" { "C:\\Old\\ps3_aio.exe".to_string() } else { here.icon.clone() }),
+            icon: Some(if ext == "pkg" { "C:\\Old\\ps3_aio.exe,-2".to_string() } else { icon_for(&here.icon, ext) }),
             command: Some(here.command.clone()),
             verb: Some(here.command.clone()),
         });

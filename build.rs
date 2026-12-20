@@ -22,6 +22,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/app.ico");
     println!("cargo:rerun-if-changed=assets/icon-256.rgba");
     println!("cargo:rerun-if-changed=assets/icon-256.z");
+    println!("cargo:rerun-if-changed=assets/pkg.ico");
 
     // Nothing to embed off Windows, and windres does not exist there anyway.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -41,8 +42,19 @@ fn main() {
     // its own working directory, which happens to be the manifest dir today.
     // Forward slashes because windres treats a lone backslash as an escape.
     let ico_path = ico.display().to_string().replace('\\', "/");
+    // 1 = the toolset's own icon (Explorer, taskbar). 2 = the .pkg logo: assoc.rs
+    // points the .pkg ProgID's DefaultIcon at `<exe>,-2`, and a negative index
+    // selects the resource by ID rather than position.
+    let pkg_ico = manifest.join("assets").join("pkg.ico");
+    let mut rc_body = format!("1 ICON \"{}\"\n", ico_path);
+    if pkg_ico.exists() {
+        let pkg_path = pkg_ico.display().to_string().replace('\\', "/");
+        rc_body.push_str(&format!("2 ICON \"{}\"\n", pkg_path));
+    } else {
+        println!("cargo:warning=assets/pkg.ico is missing - .pkg files will use the app icon");
+    }
     let rc = out.join("app.rc");
-    if std::fs::write(&rc, format!("1 ICON \"{}\"\n", ico_path)).is_err() {
+    if std::fs::write(&rc, rc_body).is_err() {
         println!("cargo:warning=could not write app.rc - the exe will have no icon");
         return;
     }

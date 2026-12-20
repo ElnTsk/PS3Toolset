@@ -3324,7 +3324,10 @@ impl App {
             let dev_path = exe
                 .components()
                 .any(|c| c.as_os_str().eq_ignore_ascii_case("target"));
-            if !dev_path && assoc::is_stale() {
+            // Run the scan whenever the toolset is registered at all: it only
+            // writes where a value differs, so it is a no-op when healthy and
+            // also picks up value changes such as the .pkg icon resource.
+            if !dev_path && (assoc::is_installed() || assoc::is_stale()) {
                 let _ = assoc::scan_and_repair(&exe);
             }
         }
