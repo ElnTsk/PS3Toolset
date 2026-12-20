@@ -23,6 +23,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/icon-256.rgba");
     println!("cargo:rerun-if-changed=assets/icon-256.z");
     println!("cargo:rerun-if-changed=assets/pkg.ico");
+    println!("cargo:rerun-if-changed=assets/self.ico");
 
     // Nothing to embed off Windows, and windres does not exist there anyway.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -45,13 +46,17 @@ fn main() {
     // 1 = the toolset's own icon (Explorer, taskbar). 2 = the .pkg logo: assoc.rs
     // points the .pkg ProgID's DefaultIcon at `<exe>,-2`, and a negative index
     // selects the resource by ID rather than position.
-    let pkg_ico = manifest.join("assets").join("pkg.ico");
+    // 2 = the .pkg package-box logo, 3 = the EBOOT/SELF database logo; assoc.rs
+    // points those ProgIDs' DefaultIcon at `<exe>,-2` and `<exe>,-3`.
     let mut rc_body = format!("1 ICON \"{}\"\n", ico_path);
-    if pkg_ico.exists() {
-        let pkg_path = pkg_ico.display().to_string().replace('\\', "/");
-        rc_body.push_str(&format!("2 ICON \"{}\"\n", pkg_path));
-    } else {
-        println!("cargo:warning=assets/pkg.ico is missing - .pkg files will use the app icon");
+    for (id, name, ext) in [(2, "pkg.ico", ".pkg"), (3, "self.ico", ".self")] {
+        let extra = manifest.join("assets").join(name);
+        if extra.exists() {
+            let path = extra.display().to_string().replace('\\', "/");
+            rc_body.push_str(&format!("{} ICON \"{}\"\n", id, path));
+        } else {
+            println!("cargo:warning=assets/{} is missing - {} files will use the app icon", name, ext);
+        }
     }
     let rc = out.join("app.rc");
     if std::fs::write(&rc, rc_body).is_err() {

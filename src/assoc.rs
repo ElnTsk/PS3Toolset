@@ -329,14 +329,15 @@ fn target_for(exe: &Path) -> Target {
     }
 }
 
-/// DefaultIcon value for one extension. `.pkg` uses the second icon resource
-/// in the exe (the package-box logo) via the negative-index form
-/// `<exe>,-2`; every other extension keeps the exe's main icon.
+/// DefaultIcon value for one extension. `.pkg` uses icon resource 2 in the exe
+/// (the package-box logo) and `.self` resource 3 (the EBOOT logo) via the
+/// negative-index form `<exe>,-N`; every other extension keeps the exe's main
+/// icon. Resource IDs are assigned in build.rs (`2 ICON pkg.ico`, `3 ICON self.ico`).
 fn icon_for(exe_text: &str, ext: &str) -> String {
-    if ext == "pkg" {
-        format!("{},-2", exe_text)
-    } else {
-        exe_text.to_string()
+    match ext {
+        "pkg" => format!("{},-2", exe_text),
+        "self" => format!("{},-3", exe_text),
+        _ => exe_text.to_string(),
     }
 }
 
