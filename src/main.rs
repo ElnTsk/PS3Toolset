@@ -486,7 +486,7 @@ impl ToolRunner {
             match result {
                 Ok(msg) => {
                     o.push_str(&msg);
-                    o.push_str(&format!("\n\nCompleted in {:.3}s\n", elapsed));
+                    o.push_str(&format!("\n\nCompleted in {:.2}s\n", elapsed));
                 }
                 Err(e) => {
                     o.push_str(&format!("\n[Error: {}]\n", e));
