@@ -507,6 +507,28 @@ fn window_icon() -> egui::IconData {
     }
 }
 
+/// Hex Editor card logo: `assets/hex-64.z` is a 64x64 RGBA image deflated with
+/// zlib (~5.5 KB), inflated once at startup into a texture.
+const HEX_ICON_SIDE: u32 = 64;
+const HEX_ICON_Z: &[u8] = include_bytes!("../assets/hex-64.z");
+
+fn load_z_texture(
+    ctx: &egui::Context,
+    name: &str,
+    side: u32,
+    z: &[u8],
+) -> Option<egui::TextureHandle> {
+    use std::io::Read;
+    let want = (side * side * 4) as usize;
+    let mut rgba = Vec::with_capacity(want);
+    flate2::read::ZlibDecoder::new(z).read_to_end(&mut rgba).ok()?;
+    if rgba.len() != want {
+        return None;
+    }
+    let img = egui::ColorImage::from_rgba_unmultiplied([side as usize, side as usize], &rgba);
+    Some(ctx.load_texture(name, img, egui::TextureOptions::LINEAR))
+}
+
 // GetConsoleWindow + ShowWindow without pulling in a windows crate: both are in
 // kernel32/user32, which the CRT already links on this target.
 #[cfg(windows)]
@@ -2859,7 +2881,7 @@ struct CatGroup {
 ///
 /// Shared by the flat category list and the grouped Resigner page, so the
 /// badge, the disabled pill and its hover reason cannot drift between the two.
-fn tool_card(ui: &mut egui::Ui, tool: &ToolDef) -> bool {
+fn tool_card(ui: &mut egui::Ui, tool: &ToolDef, icon: Option<&egui::TextureHandle>) -> bool {
     let mut launch = false;
     ui.add_space(4.0);
     egui::Frame::NONE
@@ -2868,6 +2890,10 @@ fn tool_card(ui: &mut egui::Ui, tool: &ToolDef) -> bool {
         .inner_margin(16.0)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
+                if let Some(tex) = icon {
+                    ui.add(egui::Image::new((tex.id(), egui::vec2(30.0, 30.0))));
+                    ui.add_space(2.0);
+                }
                 ui.vertical(|ui| {
                     ui.label(
                         egui::RichText::new(tool.name)
@@ -3241,6 +3267,8 @@ impl SettingsTab {
 
 struct App {
     tools: Vec<ToolDef>,
+    /// 64 px logo shown on the Hex Editor tool card.
+    hex_icon: Option<egui::TextureHandle>,
     /// Index into THEMES; the accent the whole window draws in.
     theme_ix: usize,
     categories: Vec<&'static str>,
@@ -3332,6 +3360,7 @@ impl App {
             }
         }
         let tools = all_tools();
+        let hex_icon = load_z_texture(ctx, "hex_editor_icon", HEX_ICON_SIDE, HEX_ICON_Z);
         let mut cats: Vec<&'static str> = Vec::new();
         for t in &tools {
             if !cats.contains(&t.category) { cats.push(t.category); }
@@ -3459,6 +3488,7 @@ impl App {
 
         let mut app = Self {
             tools,
+            hex_icon,
             theme_ix,
             categories: cats,
             groups,
@@ -5490,7 +5520,12 @@ impl eframe::App for App {
                 // tools that share the word "bruteforce" never share a page.
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for tool in &cat_tools {
-                        if tool_card(ui, tool) {
+                        let icon = if tool.native_func == "hex_editor" {
+                            self.hex_icon.as_ref()
+                        } else {
+                            None
+                        };
+                        if tool_card(ui, tool, icon) {
                             launch = Some(tool.clone());
                         }
                     }
