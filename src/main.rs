@@ -2915,16 +2915,49 @@ const CHANGELOG: &[Release] = &[
 ];
 
 
+/// One tab of the Settings window. Every line that used to sit in the sidebar
+/// footer lives under exactly one of these.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    Updates,
+    ConsoleKeys,
+    Credits,
+    FileTypes,
+}
+
+impl SettingsTab {
+    const ALL: [SettingsTab; 5] = [
+        SettingsTab::General,
+        SettingsTab::Updates,
+        SettingsTab::ConsoleKeys,
+        SettingsTab::Credits,
+        SettingsTab::FileTypes,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            SettingsTab::General => "General",
+            SettingsTab::Updates => "Updates",
+            SettingsTab::ConsoleKeys => "Console keys",
+            SettingsTab::Credits => "Credits",
+            SettingsTab::FileTypes => "File types",
+        }
+    }
+}
+
 struct App {
     tools: Vec<ToolDef>,
     categories: Vec<&'static str>,
     groups: Vec<CatGroup>,
     selected_category: usize,
     open_runner: Option<ToolRunner>,
-    /// Full credit list, opened from the footer. A window rather than a block
-    /// in the sidebar: the list is six sections long and a 200 px column would
-    /// either clip it or eat the nav tree to show it.
-    show_credits: bool,
+    /// Settings window, opened from the footer: what used to sit in the 200 px
+    /// footer column - build info, update status, console keys, the credits
+    /// list, the File types page - with one tab per concern.
+    show_settings: bool,
+    /// Which Settings tab is showing.
+    settings_tab: SettingsTab,
     /// Release notes, shown as their own full page in place of a category page.
     /// Opened from the sidebar row under the title and from the first launch
     /// after an update. Not a floating window any more: the notes are longer
@@ -2954,9 +2987,6 @@ struct App {
     /// The prompt is up. Starts true on a normal launch, and reopens from the
     /// sidebar footer when a reader wants to correct a key.
     identity_prompt: bool,
-    /// The File types window: register the toolset with Explorer, and show
-    /// where the editable files live.
-    show_filetypes: bool,
     /// Last thing the File types page did, one line, so a register or remove
     /// that failed is visible instead of silent.
     filetypes_note: Option<String>,
@@ -3101,9 +3131,27 @@ impl App {
             groups,
             selected_category,
             open_runner,
-            // Screenshot harness: PS3CREDITS opens the credits window so the
-            // capture can include it. Off on a normal launch.
-            show_credits: std::env::var("PS3CREDITS").is_ok(),
+            // Screenshot harness: PS3SETTINGS opens the Settings window; its
+            // value picks the tab (general, updates, keys, credits,
+            // filetypes). PS3CREDITS / PS3FILETYPES stay as aliases for the
+            // two tabs that had their own captures before. Off on a normal
+            // launch.
+            show_settings: std::env::var("PS3SETTINGS").is_ok()
+                || std::env::var("PS3CREDITS").is_ok()
+                || std::env::var("PS3FILETYPES").is_ok(),
+            settings_tab: match std::env::var("PS3SETTINGS")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "updates" => SettingsTab::Updates,
+                "keys" | "consolekeys" => SettingsTab::ConsoleKeys,
+                "credits" => SettingsTab::Credits,
+                "filetypes" => SettingsTab::FileTypes,
+                _ if std::env::var("PS3CREDITS").is_ok() => SettingsTab::Credits,
+                _ if std::env::var("PS3FILETYPES").is_ok() => SettingsTab::FileTypes,
+                _ => SettingsTab::General,
+            },
             // PS3WHATSNEW does the same for the release notes.
             //
             // The notes also open by themselves on the first launch after an
@@ -3151,9 +3199,6 @@ impl App {
             // itself is OS input and cannot be scripted, so this is the harness
             // path for proving that a dropped file checks and passes.
             identity_prompt,
-            // PS3FILETYPES opens the File types page, which is what a capture
-            // of the tab needs.
-            show_filetypes: std::env::var("PS3FILETYPES").is_ok(),
             filetypes_note: None,
             focus: opened_a_file && std::env::var("PS3FOCUS_OFF").is_err(),
             focus_title: false,
@@ -3541,6 +3586,182 @@ impl App {
 
     /// The File types page: what is registered, what it opens, and where the
     /// two editable files live.
+    /// Settings -> General: what the footer used to say about the build.
+    fn settings_general_ui(&self, ui: &mut egui::Ui) {
+        let muted = egui::Color32::from_rgb(100, 116, 139);
+        ui.add_space(4.0);
+        for line in [
+            "Updated to Rust by <ElonTusk>".to_string(),
+            format!("{} tools loaded", self.tools.len()),
+            if update::TEST_BUILD {
+                format!("build {} (TEST)", update::release_label())
+            } else {
+                format!("build {}", update::release_label())
+            },
+        ] {
+            ui.label(egui::RichText::new(line).color(muted).size(12.0));
+        }
+    }
+
+    /// Settings -> Updates: the update status line. Checking is automatic (the
+    /// launch gate plus the 10-minute pinger), so a current build just reports
+    /// "Up to date". Outdated installs start the updater on click; Unreachable
+    /// re-polls now rather than waiting for the next ping.
+    fn settings_updates_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let muted = egui::Color32::from_rgb(100, 116, 139);
+        let link_col = egui::Color32::from_rgb(125, 211, 252);
+        let good = egui::Color32::from_rgb(134, 239, 172);
+        ui.add_space(4.0);
+        let status = self
+            .update
+            .as_ref()
+            .and_then(|s| s.lock().ok())
+            .map(|g| g.clone());
+        let status_line = match &status {
+            None => Some(("Update checks are off in this run".to_string(), muted, false)),
+            Some(update::Status::Checking) => {
+                Some(("Checking for updates...".to_string(), muted, false))
+            }
+            Some(update::Status::Current { .. }) => {
+                Some(("Up to date".to_string(), good, false))
+            }
+            Some(update::Status::Outdated { latest, .. }) => Some((
+                format!(
+                    "{} available - click to update",
+                    update::release_label_of(latest)
+                ),
+                link_col,
+                true,
+            )),
+            Some(update::Status::Unreachable(_)) => {
+                Some(("Update check failed - retry".to_string(), link_col, true))
+            }
+        };
+        if let Some((text, color, clickable)) = status_line {
+            let label = egui::Label::new(egui::RichText::new(text).color(color).size(12.0));
+            if clickable {
+                let r = ui.add(label.sense(egui::Sense::click()));
+                if r.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if r.clicked() {
+                    // Outdated installs (re-reading the feed would just return
+                    // the same answer); everything else re-polls and re-arms
+                    // the pinger clock.
+                    match &status {
+                        Some(update::Status::Outdated { latest, url, .. }) => {
+                            self.updater = Some(updater::apply(
+                                ctx.clone(),
+                                url.clone(),
+                                latest.clone(),
+                            ));
+                        }
+                        _ => {
+                            self.update = Some(update::spawn(ctx.clone()));
+                            self.last_check = std::time::Instant::now();
+                        }
+                    }
+                }
+            } else {
+                ui.add(label);
+            }
+        }
+        // A rejected feed credential is invisible otherwise: amber, one line.
+        // The feed host itself is never shown - it would put the update URL
+        // in front of anyone the build is shared with.
+        if let Some(note) = status.as_ref().and_then(update::failure_reason) {
+            ui.label(
+                egui::RichText::new(note)
+                    .color(egui::Color32::from_rgb(245, 158, 11))
+                    .size(11.0),
+            );
+        }
+    }
+
+    /// Settings -> Console keys: the session identity the Liberator runs as.
+    fn settings_keys_ui(&mut self, ui: &mut egui::Ui) {
+        let muted = egui::Color32::from_rgb(100, 116, 139);
+        let good = egui::Color32::from_rgb(134, 239, 172);
+        ui.add_space(4.0);
+        let keys_text = match &self.identity {
+            Some(id) => id.footer_line(),
+            None => "Console keys not set".to_string(),
+        };
+        let keys_col = match &self.identity {
+            Some(_) => good,
+            None => muted,
+        };
+        ui.label(egui::RichText::new(keys_text).color(keys_col).size(12.0));
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(
+                "The PS3 Liberator runs as your console. The EID root key and PSN id are kept for this session only.",
+            )
+            .color(muted)
+            .size(11.0),
+        );
+        ui.add_space(6.0);
+        if ui
+            .add(egui::Button::new(egui::RichText::new("Set console keys...").size(12.0)))
+            .clicked()
+        {
+            self.identity_prompt = true;
+        }
+    }
+
+    /// Settings -> Credits: whose work this is, before the list of everyone
+    /// else's.
+    fn credits_ui(&self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(CREDITS_BY)
+                .color(egui::Color32::from_rgb(226, 232, 240))
+                .size(13.0)
+                .strong(),
+        );
+        ui.label(
+            egui::RichText::new(CREDITS_BY_NOTE)
+                .color(egui::Color32::from_rgb(148, 163, 184))
+                .size(11.0),
+        );
+        for (section, rows) in CREDITS {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(*section)
+                    .color(egui::Color32::from_rgb(125, 211, 252))
+                    .size(13.0)
+                    .strong(),
+            );
+            ui.add_space(2.0);
+            for (what, who) in rows.iter() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(
+                        egui::RichText::new(*what)
+                            .color(egui::Color32::from_rgb(148, 163, 184))
+                            .size(11.0),
+                    );
+                    ui.label(
+                        egui::RichText::new(*who)
+                            .color(egui::Color32::from_rgb(226, 232, 240))
+                            .size(11.0),
+                    );
+                });
+            }
+        }
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "{} tools loaded. Names taken from the readme shipped with each tool.",
+                self.tools.len()
+            ))
+            .color(egui::Color32::from_rgb(100, 116, 139))
+            .size(10.0),
+        );
+    }
+
     fn file_types_ui(&mut self, ui: &mut egui::Ui) {
         let muted = egui::Color32::from_rgb(100, 116, 139);
         let body = egui::Color32::from_rgb(148, 163, 184);
@@ -4532,171 +4753,29 @@ impl eframe::App for App {
                 // show_separator_line(false) because this panel draws its own
                 // rule above the credits; the default edge line would stack a
                 // second rule a few pixels above it.
-                egui::TopBottomPanel::bottom("sidebar_credits")
+                // One link at the foot of the sidebar. Everything that used to
+                // be listed here - build info, update status, console keys,
+                // credits, file types - is one tab each in the Settings
+                // window; a 200 px column was never the place to read it.
+                egui::TopBottomPanel::bottom("sidebar_settings")
                     .show_separator_line(false)
                     .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 0, right: 0, top: 0, bottom: 8 }))
                     .show_inside(ui, |ui| {
                         ui.add_space(6.0);
                         ui.separator();
                         ui.add_space(6.0);
-                        // No author line here. The credits window names the
-                        // original author at the top and the whole list under
-                        // it; repeating it in a 10 px footer next to the link
-                        // that opens that same window was just noise.
-                        let muted = egui::Color32::from_rgb(100, 116, 139);
                         let link_col = egui::Color32::from_rgb(125, 211, 252);
-                        let good = egui::Color32::from_rgb(134, 239, 172);
-
-                        // Header lines. Plain flush-left labels at one size, so the
-                        // whole footer reads as a single aligned column - the old
-                        // mix of labels and padded buttons stepped in and out.
-                        for line in [
-                            "Updated to Rust by <ElonTusk>".to_string(),
-                            format!("{} tools loaded", self.tools.len()),
-                            if update::TEST_BUILD {
-                                format!("build {} (TEST)", update::release_label())
-                            } else {
-                                format!("build {}", update::release_label())
-                            },
-                        ] {
-                            ui.label(egui::RichText::new(line).color(muted).size(10.0));
-                        }
-
-                        // Update status. Checking is automatic now - the launch
-                        // gate plus the 10-minute pinger - so a current build just
-                        // reports "Up to date" with nothing to click. Outdated
-                        // installs on click; Unreachable retries now rather than
-                        // waiting for the next ping.
-                        let status = self
-                            .update
-                            .as_ref()
-                            .and_then(|s| s.lock().ok())
-                            .map(|g| g.clone());
-                        let status_line = match &status {
-                            None => None,
-                            Some(update::Status::Checking) => {
-                                Some(("Checking for updates...".to_string(), muted, false))
-                            }
-                            Some(update::Status::Current { .. }) => {
-                                Some(("Up to date".to_string(), good, false))
-                            }
-                            Some(update::Status::Outdated { latest, .. }) => Some((
-                                format!(
-                                    "{} available - click to update",
-                                    update::release_label_of(latest)
-                                ),
-                                link_col,
-                                true,
-                            )),
-                            Some(update::Status::Unreachable(_)) => {
-                                Some(("Update check failed - retry".to_string(), link_col, true))
-                            }
-                        };
-                        if let Some((text, color, clickable)) = status_line {
-                            let label =
-                                egui::Label::new(egui::RichText::new(text).color(color).size(10.0));
-                            if clickable {
-                                let r = ui.add(label.sense(egui::Sense::click()));
-                                if r.hovered() {
-                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                if r.clicked() {
-                                    // Outdated installs (re-reading the feed would
-                                    // just return the same answer); everything else
-                                    // re-polls and re-arms the pinger clock.
-                                    match &status {
-                                        Some(update::Status::Outdated { latest, url, .. }) => {
-                                            self.updater = Some(updater::apply(
-                                                ctx.clone(),
-                                                url.clone(),
-                                                latest.clone(),
-                                            ));
-                                        }
-                                        _ => {
-                                            self.update = Some(update::spawn(ctx.clone()));
-                                            self.last_check = std::time::Instant::now();
-                                        }
-                                    }
-                                }
-                            } else {
-                                ui.add(label);
-                            }
-                        }
-
-                        // A rejected feed credential is invisible otherwise: amber,
-                        // one line, a note to whoever maintains the feed, not a user.
-                        // The feed host itself is never shown - it would put the
-                        // update URL in front of anyone the build is shared with.
-                        if let Some(note) = status.as_ref().and_then(update::failure_reason) {
-                            ui.label(
-                                egui::RichText::new(note)
-                                    .color(egui::Color32::from_rgb(245, 158, 11))
-                                    .size(10.0),
-                            );
-                        }
-
-                        ui.add_space(2.0);
-                        // Console identity. Green when both values passed, muted
-                        // when the prompt was skipped - and clickable either
-                        // way, because a key typed once and mistyped cannot be
-                        // corrected any other way now that nothing is stored.
-                        let keys_text = match &self.identity {
-                            Some(id) => id.footer_line(),
-                            None => "Console keys not set".to_string(),
-                        };
-                        let keys_col = match &self.identity {
-                            Some(_) => good,
-                            None => muted,
-                        };
-                        let keys = ui.add(
+                        let settings = ui.add(
                             egui::Label::new(
-                                egui::RichText::new(keys_text).color(keys_col).size(10.0),
+                                egui::RichText::new("Settings...").color(link_col).size(10.0),
                             )
                             .sense(egui::Sense::click()),
                         );
-                        if keys.hovered() {
+                        if settings.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
-                        if keys.clicked() {
-                            self.identity_prompt = true;
-                        }
-
-                        // Opens every third-party author the bundle stands on.
-                        let credits = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new("All credits...").color(link_col).size(10.0),
-                            )
-                            .sense(egui::Sense::click()),
-                        );
-                        if credits.hovered() {
-                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if credits.clicked() {
-                            self.show_credits = true;
-                        }
-
-                        // Explorer integration and the two editable files. The
-                        // label says what state it is in, so a reader who
-                        // double-clicked a file and got a window instead knows
-                        // why without opening the page.
-                        let ft_text = if assoc::is_installed() {
-                            "File types... (registered)"
-                        } else if assoc::is_stale() {
-                            "File types... (fix paths)"
-                        } else {
-                            "File types..."
-                        };
-                        let ft = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(ft_text).color(link_col).size(10.0),
-                            )
-                            .sense(egui::Sense::click()),
-                        );
-                        if ft.hovered() {
-                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if ft.clicked() {
-                            self.show_filetypes = true;
+                        if settings.clicked() {
+                            self.show_settings = true;
                         }
                     });
 
@@ -4810,108 +4889,90 @@ impl eframe::App for App {
                 }
             });
 
-        // Credits window, opened from the sidebar footer. Drawn after the
-        // central panel so it floats above whatever page is showing, and it is
-        // a window rather than a sidebar block because six sections in a 200 px
-        // column would either clip or push the nav tree off the bottom.
-        if self.show_credits {
+        // Settings window, opened from the sidebar footer. Build info, update
+        // status, console keys, the credits list and the File types page all
+        // live here, one tab each. Drawn after the central panel so it floats
+        // above whatever page is showing.
+        if self.show_settings {
             let mut open = true;
-            egui::Window::new("Credits")
+            egui::Window::new("Settings")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
-                .default_width(430.0)
-                .default_height(440.0)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(60.0, 0.0))
+                .default_width(620.0)
+                .default_height(560.0)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            // Whose work this is, before the list of everyone
-                            // else's. Same words as the sidebar footer.
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new(CREDITS_BY)
-                                    .color(egui::Color32::from_rgb(226, 232, 240))
-                                    .size(13.0)
-                                    .strong(),
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for tab in SettingsTab::ALL {
+                            let selected = self.settings_tab == tab;
+                            let btn = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new(tab.label())
+                                        .color(if selected {
+                                            egui::Color32::WHITE
+                                        } else {
+                                            egui::Color32::from_rgb(148, 163, 184)
+                                        })
+                                        .size(12.0),
+                                )
+                                .fill(if selected {
+                                    egui::Color32::from_rgb(34, 211, 238)
+                                } else {
+                                    egui::Color32::TRANSPARENT
+                                })
+                                .stroke(if selected {
+                                    egui::Stroke::NONE
+                                } else {
+                                    egui::Stroke::new(1.0, egui::Color32::from_rgb(51, 65, 85))
+                                })
+                                .rounding(5.0)
+                                .min_size(egui::vec2(0.0, 24.0)),
                             );
-                            ui.label(
-                                egui::RichText::new(CREDITS_BY_NOTE)
-                                    .color(egui::Color32::from_rgb(148, 163, 184))
-                                    .size(11.0),
-                            );
-                            for (section, rows) in CREDITS {
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(*section)
-                                        .color(egui::Color32::from_rgb(125, 211, 252))
-                                        .size(13.0)
-                                        .strong(),
-                                );
-                                ui.add_space(2.0);
-                                for (what, who) in rows.iter() {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        ui.label(
-                                            egui::RichText::new(*what)
-                                                .color(egui::Color32::from_rgb(148, 163, 184))
-                                                .size(11.0),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(*who)
-                                                .color(egui::Color32::from_rgb(226, 232, 240))
-                                                .size(11.0),
-                                        );
-                                    });
-                                }
+                            if btn.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} tools loaded. Names taken from the readme shipped with each tool.",
-                                    self.tools.len()
-                                ))
-                                .color(egui::Color32::from_rgb(100, 116, 139))
-                                .size(10.0),
-                            );
-                        });
+                            if btn.clicked() {
+                                self.settings_tab = tab;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    // Same body height on every tab, so the window does not
+                    // jump when the reader switches between them.
+                    ui.set_min_height(470.0);
+                    match self.settings_tab {
+                        SettingsTab::General => self.settings_general_ui(ui),
+                        SettingsTab::Updates => self.settings_updates_ui(ui, ctx),
+                        SettingsTab::ConsoleKeys => self.settings_keys_ui(ui),
+                        SettingsTab::Credits => {
+                            egui::ScrollArea::vertical()
+                                .id_salt("settings_credits_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| self.credits_ui(ui));
+                        }
+                        SettingsTab::FileTypes => {
+                            egui::ScrollArea::vertical()
+                                .id_salt("settings_filetypes_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| self.file_types_ui(ui));
+                        }
+                    }
                 });
             // Escape closes it like any other transient panel.
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 open = false;
             }
             if !open {
-                self.show_credits = false;
-            }
-        }
-
-        // File types window, opened from the sidebar footer next to the
-        // credits. Registering with Explorer is the one thing in the toolset
-        // that writes outside its own process, so it is a page the reader
-        // opens on purpose, with the exact keys it touches listed on it.
-        if self.show_filetypes {
-            let mut open = true;
-            egui::Window::new("File types")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(true)
-                .default_width(560.0)
-                .default_height(520.0)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| self.file_types_ui(ui));
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                open = false;
-            }
-            if !open {
-                self.show_filetypes = false;
+                self.show_settings = false;
             }
         }
 
         // Drop overlay, painted above everything else while a file is held over
-        // the window. Drawn after the credits window so it covers it too.
+        // the window. Drawn after the Settings window so it covers it too.
         self.show_drop_overlay(ctx);
 
         // Screenshot harness: let the panel settle, ask egui for one frame,
