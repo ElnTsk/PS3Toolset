@@ -3623,14 +3623,16 @@ impl App {
 
                     let enabled = phase.can_start();
                     let mut btn = egui::Button::new(
-                        egui::RichText::new(label)
-                            .size(14.0)
-                            .color(egui::Color32::from_rgb(248, 250, 252)),
+                        egui::RichText::new(label).size(14.0).color(if enabled {
+                            ink_on_accent()
+                        } else {
+                            egui::Color32::from_rgb(100, 116, 139)
+                        }),
                     )
                     .fill(if enabled {
-                        egui::Color32::from_rgb(37, 99, 235)
+                        accent()
                     } else {
-                        egui::Color32::from_rgb(30, 58, 138)
+                        raised()
                     })
                     .min_size(egui::vec2(w, 34.0))
                     .corner_radius(6);
@@ -3767,7 +3769,7 @@ impl App {
             egui::Order::Foreground,
             egui::Id::new("drop_overlay"),
         ));
-        painter.rect_filled(screen, 0.0, egui::Color32::from_rgba_unmultiplied(2, 6, 15, 210));
+        painter.rect_filled(screen, 0.0, with_alpha(deep(), 210));
         painter.rect_stroke(
             screen.shrink(8.0),
             8.0,
@@ -4517,7 +4519,7 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(
-                            "The EID root key and PSN id the licence tools run on.",
+                            "The EID root key and PSN ID the licence tools run on.",
                         )
                         .size(13.0)
                         .color(egui::Color32::from_rgb(148, 163, 184)),
@@ -4592,8 +4594,8 @@ impl App {
                                 )
                             } else {
                                 (
-                                    egui::Color32::from_rgb(17, 24, 39),
-                                    egui::Color32::from_rgba_unmultiplied(71, 85, 105, 160),
+                                    raised(),
+                                    border(),
                                 )
                             };
                             let mut browsed: Option<std::path::PathBuf> = None;
@@ -4721,18 +4723,29 @@ impl App {
 
                             // -- PSN id ---------------------------------------
                             ui.label(
-                                egui::RichText::new("PSN id")
+                                egui::RichText::new("PSN ID")
                                     .size(12.0)
                                     .strong()
                                     .color(egui::Color32::from_rgb(226, 232, 240)),
                             );
                             ui.add_space(4.0);
-                            let psn_resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.identity_form.psn)
-                                    .font(egui::TextStyle::Monospace)
-                                    .hint_text("16 hex digits")
-                                    .desired_width(ui.available_width()),
-                            );
+                            let psn_resp = egui::Frame::NONE
+                                .fill(raised())
+                                .stroke(egui::Stroke::new(1.0, border()))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.identity_form.psn)
+                                            .frame(false)
+                                            .font(egui::TextStyle::Monospace)
+                                            .text_color(egui::Color32::from_rgb(241, 245, 249))
+                                            .hint_text("16 hex digits")
+                                            .desired_width(ui.available_width()),
+                                    )
+                                })
+                                .inner;
                             if psn_resp.changed() {
                                 // The id is upper-case everywhere it surfaces;
                                 // fold the field as it is typed so it never
@@ -4809,9 +4822,7 @@ impl App {
                                             .fill(egui::Color32::TRANSPARENT)
                                             .stroke(egui::Stroke::new(
                                                 1.0,
-                                                egui::Color32::from_rgba_unmultiplied(
-                                                    71, 85, 105, 150,
-                                                ),
+                                                with_alpha(border(), 150),
                                             ))
                                             .corner_radius(5),
                                         );
@@ -4847,16 +4858,14 @@ impl App {
                                     if psn_ready {
                                         let copy = ui.add(
                                             egui::Button::new(
-                                                egui::RichText::new("Copy PSN id")
+                                                egui::RichText::new("Copy PSN ID")
                                                     .size(11.0)
                                                     .color(egui::Color32::from_rgb(148, 163, 184)),
                                             )
                                             .fill(egui::Color32::TRANSPARENT)
                                             .stroke(egui::Stroke::new(
                                                 1.0,
-                                                egui::Color32::from_rgba_unmultiplied(
-                                                    71, 85, 105, 150,
-                                                ),
+                                                with_alpha(border(), 150),
                                             ))
                                             .corner_radius(5),
                                         );
@@ -8371,7 +8380,7 @@ fn hex_inspector_ui(ui: &mut egui::Ui, st: &mut HexState) {
                     ui.painter().rect_filled(
                         egui::Rect::from_min_size(top, egui::vec2(pane_w, row_h)),
                         0.0,
-                        egui::Color32::from_rgb(12, 44, 54),
+                        accent_dark(),
                     );
                 }
                 let mut clicked = false;
@@ -9011,7 +9020,7 @@ fn drop_zone(ui: &mut egui::Ui, runner: &ToolRunner) {
     } else {
         (
             deep(),
-            with_alpha(accent(), 70),
+            with_alpha(accent_text(), 70),
             1.0,
         )
     };

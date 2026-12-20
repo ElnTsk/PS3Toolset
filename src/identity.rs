@@ -134,7 +134,7 @@ pub fn check_eid_root_key(input: &str) -> Result<EidKey, String> {
 pub fn check_psn_id(input: &str) -> Result<String, String> {
     let hex = strip_hex(input);
     if hex.is_empty() {
-        return Err("Enter the PSN id.".into());
+        return Err("Enter the PSN ID.".into());
     }
     if let Some(c) = first_bad(&hex) {
         return Err(format!("'{}' is not a hex digit.", c));
@@ -150,7 +150,7 @@ pub fn check_psn_id(input: &str) -> Result<String, String> {
     // pass here would be a lie about a check that is already only a shape test.
     let first = hex.chars().next().unwrap_or('0');
     if hex.chars().all(|c| c == first) {
-        return Err("Every digit is the same - that is a placeholder, not a PSN id.".into());
+        return Err("Every digit is the same - that is a placeholder, not a PSN ID.".into());
     }
     // The PSN id is shown upper-case everywhere it surfaces (footer line,
     // prompts, reports). hex_encode-style lowercasing made it read lower-case
@@ -375,7 +375,7 @@ impl Identity {
     /// loaded, not enough to leak it. The PSN id is not secret the way the key
     /// is, but it is still an account handle, so it gets the same treatment.
     pub fn footer_line(&self) -> String {
-        format!("keys {} / psn {}...", self.eid.masked(), &self.psn[..4])
+        format!("keys {} / PSN {}...", self.eid.masked(), &self.psn[..4])
     }
 }
 
@@ -488,10 +488,10 @@ mod tests {
             eid: check_eid_root_key(KEY32).unwrap(),
             psn: "0123456789abcdef".into(),
         };
-        assert_eq!(id.footer_line(), "keys 00112233... / psn 0123...");
+        assert_eq!(id.footer_line(), "keys 00112233... / PSN 0123...");
         // The stored id keeps its case through the footer.
         let up = Identity { eid: check_eid_root_key(KEY32).unwrap(), psn: "0123456789ABCDEF".into() };
-        assert_eq!(up.footer_line(), "keys 00112233... / psn 0123...");
+        assert_eq!(up.footer_line(), "keys 00112233... / PSN 0123...");
     }
 
     #[test]
