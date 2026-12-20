@@ -3607,8 +3607,9 @@ impl App {
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
+            let inst_label = if live { "Installed Extensions" } else { "Install extensions" };
             let inst = ui.add(
-                egui::Button::new(egui::RichText::new("Install extensions").color(egui::Color32::WHITE).size(12.0))
+                egui::Button::new(egui::RichText::new(inst_label).color(egui::Color32::WHITE).size(12.0))
                     .fill(egui::Color32::from_rgb(34, 211, 238))
                     .min_size(egui::vec2(150.0, 26.0)),
             );
@@ -3638,8 +3639,13 @@ impl App {
                 "Install extensions"
             };
             let reg = ui.add(
-                egui::Button::new(egui::RichText::new(label).size(12.0))
-                    .min_size(egui::vec2(120.0, 26.0)),
+                egui::Button::new(
+                    egui::RichText::new(label)
+                        .color(egui::Color32::from_rgb(15, 23, 42))
+                        .size(12.0),
+                )
+                .fill(egui::Color32::from_rgb(245, 158, 11))
+                .min_size(egui::vec2(120.0, 26.0)),
             );
             if reg.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -3664,7 +3670,8 @@ impl App {
                 });
             }
             let rem = ui.add(
-                egui::Button::new(egui::RichText::new("Remove").size(12.0))
+                egui::Button::new(egui::RichText::new("Remove").color(egui::Color32::WHITE).size(12.0))
+                    .fill(egui::Color32::from_rgb(239, 68, 68))
                     .min_size(egui::vec2(90.0, 26.0)),
             );
             if rem.hovered() {
