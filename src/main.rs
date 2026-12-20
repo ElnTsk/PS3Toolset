@@ -4957,6 +4957,27 @@ fn write_bmp(path: &str, img: &egui::ColorImage) -> std::io::Result<()> {
 
 /// One status line under an identity field. Reserves its height when there is
 /// nothing to say, so the two field blocks do not jump as the reader types.
+/// Full-window placeholder while the launch update check is in flight, so the
+/// identity prompt never flashes ahead of an Update required page.
+fn show_update_checking(ctx: &egui::Context) {
+    let bg = bg();
+    ctx.layer_painter(egui::LayerId::background())
+        .rect_filled(ctx.screen_rect(), 0.0, bg);
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE.fill(bg))
+        .show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.34).max(40.0));
+                ui.label(
+                    egui::RichText::new(lang::tr(lang::CHECKING))
+                        .size(16.0)
+                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                );
+            });
+        });
+    ctx.request_repaint_after(std::time::Duration::from_millis(120));
+}
+
 fn identity_status_line(ui: &mut egui::Ui, status: Option<&identity::Status>) {
     let (text, color) = match status {
         None => (
@@ -4977,9 +4998,32 @@ fn identity_status_line(ui: &mut egui::Ui, status: Option<&identity::Status>) {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // The identity prompt is ahead of everything, including the update gate:
-        // it is the first-run screen, it asks once, and nothing behind it has
-        // been built yet so there is nothing to click through to.
+        // Update gate first, identity prompt second: an outdated build is
+        // replaced before it ever asks for keys - the fresh build asks on its
+        // own first launch. While the launch check is in flight the identity
+        // form is held back so it cannot flash for a second and then be
+        // replaced by the Update required page. Focused file-open windows skip
+        // both, as before.
+        if !(self.focus && self.open_runner.is_some()) {
+            if let Some(status) = &self.update {
+                if let Some((latest, url, notes)) = update::blocked(status) {
+                    self.show_update_gate(ctx, &latest, &url, &notes);
+                    self.shot_tick(ctx);
+                    return;
+                }
+                let checking = status
+                    .lock()
+                    .ok()
+                    .map_or(false, |g| matches!(*g, update::Status::Checking));
+                if checking {
+                    show_update_checking(ctx);
+                    self.shot_tick(ctx);
+                    return;
+                }
+            }
+        }
+        // After the update check settles (current, offline, or checks off):
+        // the first-run console identity screen.
         if self.identity_prompt {
             self.harness_drop_key();
             self.show_identity_prompt(ctx);
