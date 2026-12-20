@@ -62,12 +62,12 @@ fn mix_rgb(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
 /// A dark tint of the accent: the quiet fill behind accent text (the identity
 /// drop well, the armed drop panel).
 fn accent_dark() -> egui::Color32 {
-    mix_rgb(accent(), egui::Color32::from_rgb(15, 23, 42), 0.28)
+    mix_rgb(accent(), bg(), 0.28)
 }
 
 /// Darker still, for the hovered drop panel fill.
 fn accent_hover_bg() -> egui::Color32 {
-    mix_rgb(accent(), egui::Color32::from_rgb(10, 17, 27), 0.12)
+    mix_rgb(accent(), deep(), 0.12)
 }
 
 /// Text drawn on an accent fill. Dark for every theme, because the accents are
@@ -80,23 +80,84 @@ struct Theme {
     name: &'static str,
     accent: egui::Color32,
     soft: egui::Color32,
+    bg: egui::Color32,
+    card: egui::Color32,
+    raised: egui::Color32,
+    border: egui::Color32,
+    deep: egui::Color32,
 }
 
-// Same saturation and lightness as the original blue, rotated round the hue
-// wheel, plus the neutral.
+// Each theme repaints the whole shell, not just the accent: bg is the page and
+// sidebar, card the cards/windows/inputs, raised the buttons, border strokes
+// and hover, deep the console and drop wells. Text stays white/gray in every
+// theme. The first six are the bright accents; the next nine are darker-hued
+// primaries and secondaries; AMOLED is pure black surfaces. Tool Launch buttons
+// keep their own colours and are not themed.
 const THEMES: &[Theme] = &[
-    Theme { name: "Blue", accent: egui::Color32::from_rgb(34, 211, 238), soft: egui::Color32::from_rgb(125, 211, 252) },
-    Theme { name: "Red", accent: egui::Color32::from_rgb(238, 34, 34), soft: egui::Color32::from_rgb(242, 91, 91) },
-    Theme { name: "Orange", accent: egui::Color32::from_rgb(238, 129, 34), soft: egui::Color32::from_rgb(242, 162, 91) },
-    Theme { name: "Yellow", accent: egui::Color32::from_rgb(238, 211, 34), soft: egui::Color32::from_rgb(242, 222, 91) },
-    Theme { name: "Green", accent: egui::Color32::from_rgb(34, 238, 85), soft: egui::Color32::from_rgb(91, 242, 129) },
-    Theme { name: "Gray", accent: egui::Color32::from_rgb(136, 136, 136), soft: egui::Color32::from_rgb(167, 167, 167) },
+    Theme { name: "Blue", accent: egui::Color32::from_rgb(34, 211, 238), soft: egui::Color32::from_rgb(125, 211, 252), bg: egui::Color32::from_rgb(7, 23, 29), card: egui::Color32::from_rgb(19, 42, 54), raised: egui::Color32::from_rgb(25, 53, 67), border: egui::Color32::from_rgb(49, 85, 104), deep: egui::Color32::from_rgb(3, 13, 17) },
+    Theme { name: "Red", accent: egui::Color32::from_rgb(238, 34, 34), soft: egui::Color32::from_rgb(242, 91, 91), bg: egui::Color32::from_rgb(22, 10, 14), card: egui::Color32::from_rgb(39, 24, 33), raised: egui::Color32::from_rgb(50, 31, 43), border: egui::Color32::from_rgb(82, 57, 71), deep: egui::Color32::from_rgb(13, 5, 8) },
+    Theme { name: "Orange", accent: egui::Color32::from_rgb(238, 129, 34), soft: egui::Color32::from_rgb(242, 162, 91), bg: egui::Color32::from_rgb(22, 17, 14), card: egui::Color32::from_rgb(39, 34, 33), raised: egui::Color32::from_rgb(50, 43, 43), border: egui::Color32::from_rgb(82, 72, 71), deep: egui::Color32::from_rgb(13, 10, 8) },
+    Theme { name: "Yellow", accent: egui::Color32::from_rgb(238, 211, 34), soft: egui::Color32::from_rgb(242, 222, 91), bg: egui::Color32::from_rgb(22, 23, 14), card: egui::Color32::from_rgb(39, 42, 33), raised: egui::Color32::from_rgb(50, 53, 43), border: egui::Color32::from_rgb(82, 85, 71), deep: egui::Color32::from_rgb(13, 13, 8) },
+    Theme { name: "Green", accent: egui::Color32::from_rgb(34, 238, 85), soft: egui::Color32::from_rgb(91, 242, 129), bg: egui::Color32::from_rgb(7, 25, 17), card: egui::Color32::from_rgb(19, 44, 38), raised: egui::Color32::from_rgb(25, 56, 49), border: egui::Color32::from_rgb(49, 89, 79), deep: egui::Color32::from_rgb(3, 15, 11) },
+    Theme { name: "Gray", accent: egui::Color32::from_rgb(136, 136, 136), soft: egui::Color32::from_rgb(167, 167, 167), bg: egui::Color32::from_rgb(15, 18, 21), card: egui::Color32::from_rgb(29, 34, 43), raised: egui::Color32::from_rgb(37, 44, 55), border: egui::Color32::from_rgb(65, 73, 87), deep: egui::Color32::from_rgb(8, 10, 13) },
+    Theme { name: "Navy", accent: egui::Color32::from_rgb(37, 99, 235), soft: egui::Color32::from_rgb(96, 165, 250), bg: egui::Color32::from_rgb(7, 15, 29), card: egui::Color32::from_rgb(19, 31, 53), raised: egui::Color32::from_rgb(26, 39, 67), border: egui::Color32::from_rgb(50, 67, 103), deep: egui::Color32::from_rgb(4, 8, 17) },
+    Theme { name: "Teal", accent: egui::Color32::from_rgb(13, 148, 136), soft: egui::Color32::from_rgb(45, 212, 191), bg: egui::Color32::from_rgb(6, 18, 21), card: egui::Color32::from_rgb(17, 36, 43), raised: egui::Color32::from_rgb(23, 45, 55), border: egui::Color32::from_rgb(46, 75, 87), deep: egui::Color32::from_rgb(2, 10, 13) },
+    Theme { name: "Emerald", accent: egui::Color32::from_rgb(5, 150, 105), soft: egui::Color32::from_rgb(52, 211, 153), bg: egui::Color32::from_rgb(5, 19, 19), card: egui::Color32::from_rgb(16, 36, 40), raised: egui::Color32::from_rgb(22, 45, 51), border: egui::Color32::from_rgb(44, 75, 82), deep: egui::Color32::from_rgb(2, 11, 11) },
+    Theme { name: "Crimson", accent: egui::Color32::from_rgb(185, 28, 28), soft: egui::Color32::from_rgb(248, 113, 113), bg: egui::Color32::from_rgb(18, 10, 13), card: egui::Color32::from_rgb(34, 24, 32), raised: egui::Color32::from_rgb(43, 31, 42), border: egui::Color32::from_rgb(73, 56, 70), deep: egui::Color32::from_rgb(10, 5, 8) },
+    Theme { name: "Amber", accent: egui::Color32::from_rgb(180, 83, 9), soft: egui::Color32::from_rgb(245, 158, 11), bg: egui::Color32::from_rgb(18, 14, 12), card: egui::Color32::from_rgb(33, 29, 31), raised: egui::Color32::from_rgb(43, 37, 40), border: egui::Color32::from_rgb(72, 65, 67), deep: egui::Color32::from_rgb(10, 8, 7) },
+    Theme { name: "Royal", accent: egui::Color32::from_rgb(109, 40, 217), soft: egui::Color32::from_rgb(139, 92, 246), bg: egui::Color32::from_rgb(13, 10, 27), card: egui::Color32::from_rgb(26, 25, 51), raised: egui::Color32::from_rgb(34, 32, 65), border: egui::Color32::from_rgb(61, 58, 100), deep: egui::Color32::from_rgb(7, 6, 16) },
+    Theme { name: "Magenta", accent: egui::Color32::from_rgb(162, 28, 175), soft: egui::Color32::from_rgb(217, 70, 239), bg: egui::Color32::from_rgb(17, 10, 24), card: egui::Color32::from_rgb(32, 24, 47), raised: egui::Color32::from_rgb(41, 31, 60), border: egui::Color32::from_rgb(70, 56, 94), deep: egui::Color32::from_rgb(9, 5, 15) },
+    Theme { name: "Bronze", accent: egui::Color32::from_rgb(146, 99, 52), soft: egui::Color32::from_rgb(200, 150, 100), bg: egui::Color32::from_rgb(16, 15, 15), card: egui::Color32::from_rgb(30, 31, 35), raised: egui::Color32::from_rgb(39, 39, 45), border: egui::Color32::from_rgb(67, 67, 74), deep: egui::Color32::from_rgb(8, 8, 9) },
+    Theme { name: "Indigo", accent: egui::Color32::from_rgb(79, 70, 229), soft: egui::Color32::from_rgb(129, 140, 248), bg: egui::Color32::from_rgb(11, 13, 28), card: egui::Color32::from_rgb(23, 28, 53), raised: egui::Color32::from_rgb(31, 36, 66), border: egui::Color32::from_rgb(56, 62, 102), deep: egui::Color32::from_rgb(5, 7, 17) },
+    Theme { name: "AMOLED", accent: egui::Color32::from_rgb(226, 232, 240), soft: egui::Color32::from_rgb(248, 250, 252), bg: egui::Color32::from_rgb(0, 0, 0), card: egui::Color32::from_rgb(8, 8, 8), raised: egui::Color32::from_rgb(16, 16, 16), border: egui::Color32::from_rgb(40, 40, 40), deep: egui::Color32::from_rgb(0, 0, 0) },
 ];
+
+static BG_RGB: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new((5 << 16) | (8 << 8) | 12);
+static CARD_RGB: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new((17 << 16) | (23 << 8) | 33);
+static RAISED_RGB: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new((24 << 16) | (31 << 8) | 44);
+static BORDER_RGB: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new((52 << 16) | (61 << 8) | 78);
+static DEEP_RGB: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new((2 << 16) | (4 << 8) | 7);
 
 fn apply_theme(ix: usize) {
     let t = &THEMES[ix.min(THEMES.len() - 1)];
-    ACCENT_RGB.store(pack_rgb(t.accent), std::sync::atomic::Ordering::Relaxed);
-    SOFT_RGB.store(pack_rgb(t.soft), std::sync::atomic::Ordering::Relaxed);
+    use std::sync::atomic::Ordering::Relaxed;
+    ACCENT_RGB.store(pack_rgb(t.accent), Relaxed);
+    SOFT_RGB.store(pack_rgb(t.soft), Relaxed);
+    BG_RGB.store(pack_rgb(t.bg), Relaxed);
+    CARD_RGB.store(pack_rgb(t.card), Relaxed);
+    RAISED_RGB.store(pack_rgb(t.raised), Relaxed);
+    BORDER_RGB.store(pack_rgb(t.border), Relaxed);
+    DEEP_RGB.store(pack_rgb(t.deep), Relaxed);
+}
+
+/// Page and sidebar fill.
+pub(crate) fn bg() -> egui::Color32 {
+    unpack_rgb(BG_RGB.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Cards, windows, inputs.
+pub(crate) fn card() -> egui::Color32 {
+    unpack_rgb(CARD_RGB.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Secondary buttons and tabs.
+pub(crate) fn raised() -> egui::Color32 {
+    unpack_rgb(RAISED_RGB.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Strokes, dividers, hover fill.
+pub(crate) fn border() -> egui::Color32 {
+    unpack_rgb(BORDER_RGB.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Console and drop wells.
+pub(crate) fn deep() -> egui::Color32 {
+    unpack_rgb(DEEP_RGB.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 fn theme_file() -> Option<PathBuf> {
@@ -155,7 +216,17 @@ fn theme_label(ix: usize) -> &'static str {
         2 => lang::tr(lang::ORANGE),
         3 => lang::tr(lang::YELLOW),
         4 => lang::tr(lang::GREEN),
-        _ => lang::tr(lang::GRAY),
+        5 => lang::tr(lang::GRAY),
+        6 => lang::tr(lang::NAVY),
+        7 => lang::tr(lang::TEAL),
+        8 => lang::tr(lang::EMERALD),
+        9 => lang::tr(lang::CRIMSON),
+        10 => lang::tr(lang::AMBER),
+        11 => lang::tr(lang::ROYAL),
+        12 => lang::tr(lang::MAGENTA),
+        13 => lang::tr(lang::BRONZE),
+        14 => lang::tr(lang::INDIGO),
+        _ => lang::tr(lang::AMOLED),
     }
 }
 
@@ -428,21 +499,25 @@ fn hide_console() {
 #[cfg(not(windows))]
 fn hide_console() {}
 
-fn setup_fonts(ctx: &egui::Context) {
-    // Lock the app to its dark design regardless of the OS theme, so a machine
-    // in light mode does not render the toolset washed out.
+fn apply_theme_style(ctx: &egui::Context) {
+    // Lock the app to its dark design regardless of the OS theme, and paint the
+    // egui-drawn widgets (inputs, scrollbars, separators) in the theme palette.
     ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
-    style.visuals.panel_fill = egui::Color32::from_rgb(15, 23, 42);
-    style.visuals.window_fill = egui::Color32::from_rgb(30, 41, 59);
-    style.visuals.extreme_bg_color = egui::Color32::from_rgb(30, 41, 59);
-    style.visuals.faint_bg_color = egui::Color32::from_rgb(30, 41, 59);
-    style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(30, 41, 59);
-    style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(51, 65, 85);
-    style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(71, 85, 105);
-    style.visuals.selection.bg_fill = egui::Color32::from_rgb(59, 130, 246);
+    style.visuals.panel_fill = bg();
+    style.visuals.window_fill = card();
+    style.visuals.extreme_bg_color = card();
+    style.visuals.faint_bg_color = card();
+    style.visuals.widgets.inactive.bg_fill = card();
+    style.visuals.widgets.hovered.bg_fill = border();
+    style.visuals.widgets.active.bg_fill = raised();
+    style.visuals.selection.bg_fill = accent();
     ctx.set_style(style);
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    apply_theme_style(ctx);
     add_cjk_fonts(ctx);
 }
 
@@ -2750,7 +2825,7 @@ fn tool_card(ui: &mut egui::Ui, tool: &ToolDef) -> bool {
     let mut launch = false;
     ui.add_space(4.0);
     egui::Frame::NONE
-        .fill(egui::Color32::from_rgb(30, 41, 59))
+        .fill(card())
         .rounding(10.0)
         .inner_margin(16.0)
         .show(ui, |ui| {
@@ -2783,7 +2858,7 @@ fn tool_card(ui: &mut egui::Ui, tool: &ToolDef) -> bool {
                     // row, because the row already carries the description.
                     let (fill, label_color) = match blocked {
                         Some(_) => (
-                            egui::Color32::from_rgb(51, 65, 85),
+                            border(),
                             egui::Color32::from_rgb(100, 116, 139),
                         ),
                         None => (tool.color, egui::Color32::WHITE),
@@ -3162,7 +3237,12 @@ struct App {
 
 impl App {
     fn new(ctx: &egui::Context) -> Self {
-        let theme_ix = theme_load();
+        // PS3THEME=<name> forces a theme for screenshot runs; normal launches
+        // read %APPDATA%\PS3AIO	heme.txt.
+        let theme_ix = std::env::var("PS3THEME")
+            .ok()
+            .and_then(|n| THEMES.iter().position(|t| t.name.eq_ignore_ascii_case(n.trim())))
+            .unwrap_or_else(theme_load);
         apply_theme(theme_ix);
         // PS3LANG=<code> forces a language for screenshot runs; normal launches
         // read %APPDATA%\PS3AIO\language.txt.
@@ -3171,6 +3251,7 @@ impl App {
             .and_then(|c| lang::LANGS.iter().position(|l| l.code.eq_ignore_ascii_case(c.trim())))
             .unwrap_or_else(lang_load);
         lang::set(lang_ix);
+        apply_theme_style(ctx);
         let tools = all_tools();
         let mut cats: Vec<&'static str> = Vec::new();
         for t in &tools {
@@ -3427,7 +3508,7 @@ impl App {
         // that drew the real window, so without this a strip of tool cards shows
         // along the right edge and the notice looks laid over a working toolset
         // rather than replacing it.
-        let bg = egui::Color32::from_rgb(15, 23, 42);
+        let bg = bg();
         ctx.layer_painter(egui::LayerId::background())
             .rect_filled(ctx.screen_rect(), 0.0, bg);
         egui::CentralPanel::default()
@@ -3872,8 +3953,8 @@ impl App {
     fn settings_theme_ui(&mut self, ui: &mut egui::Ui) {
         settings_heading(ui, lang::tr(lang::HEADING_THEME));
         ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
             for (ix, theme) in THEMES.iter().enumerate() {
                 let selected = self.theme_ix == ix;
                 let btn = ui.add(
@@ -3898,6 +3979,7 @@ impl App {
                 if btn.clicked() && !selected {
                     self.theme_ix = ix;
                     apply_theme(ix);
+                    apply_theme_style(ui.ctx());
                     theme_save(ix);
                 }
             }
@@ -3967,12 +4049,12 @@ impl App {
                     .fill(if selected {
                         accent()
                     } else {
-                        egui::Color32::from_rgb(22, 31, 48)
+                        raised()
                     })
                     .stroke(if selected {
                         egui::Stroke::NONE
                     } else {
-                        egui::Stroke::new(1.0, egui::Color32::from_rgb(51, 65, 85))
+                        egui::Stroke::new(1.0, border())
                     })
                     .rounding(6.0)
                     .min_size(egui::vec2(160.0, 28.0)),
@@ -4158,7 +4240,7 @@ impl App {
             let reg = ui.add(
                 egui::Button::new(
                     egui::RichText::new(label)
-                        .color(egui::Color32::from_rgb(15, 23, 42))
+                        .color(bg())
                         .size(12.0),
                 )
                 .fill(egui::Color32::from_rgb(245, 158, 11))
@@ -4358,7 +4440,7 @@ impl App {
     /// licences. Blocking an unpacker behind a console key would be a gate for
     /// its own sake.
     fn show_identity_prompt(&mut self, ctx: &egui::Context) {
-        let bg = egui::Color32::from_rgb(15, 23, 42);
+        let bg = bg();
         ctx.layer_painter(egui::LayerId::background())
             .rect_filled(ctx.screen_rect(), 0.0, bg);
 
@@ -4409,7 +4491,7 @@ impl App {
                     ui.add_space(18.0);
 
                     egui::Frame::NONE
-                        .fill(egui::Color32::from_rgb(20, 29, 46))
+                        .fill(card())
                         .stroke(egui::Stroke::new(
                             1.0,
                             with_alpha(accent(), 110),
@@ -4877,7 +4959,7 @@ impl eframe::App for App {
             egui::TopBottomPanel::top("focus_bar")
                 .frame(
                     egui::Frame::NONE
-                        .fill(egui::Color32::from_rgb(15, 23, 42))
+                        .fill(bg())
                         .inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 6 }),
                 )
                 .show(ctx, |ui| {
@@ -4908,7 +4990,7 @@ impl eframe::App for App {
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::NONE
-                        .fill(egui::Color32::from_rgb(15, 23, 42))
+                        .fill(bg())
                         .inner_margin(24.0),
                 )
                 .show(ctx, |ui| {
@@ -4985,7 +5067,7 @@ impl eframe::App for App {
 
         egui::SidePanel::left("sidebar")
             .exact_width(200.0)
-            .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(15, 23, 42)).inner_margin(12.0))
+            .frame(egui::Frame::NONE.fill(bg()).inner_margin(12.0))
             .show(ctx, |ui| {
                 ui.add_space(6.0);
                 // Update status above the title, where it is seen on launch.
@@ -5014,9 +5096,9 @@ impl eframe::App for App {
                             .strong(),
                     )
                     .fill(if wn_selected {
-                        egui::Color32::from_rgb(30, 41, 59)
+                        card()
                     } else {
-                        egui::Color32::from_rgb(22, 31, 48)
+                        raised()
                     })
                     .min_size(egui::vec2(ui.available_width().max(120.0), 26.0))
                     .corner_radius(6),
@@ -5076,7 +5158,7 @@ impl eframe::App for App {
                                         .size(12.0)
                                         .strong(),
                                 )
-                                .fill(egui::Color32::from_rgb(22, 31, 48))
+                                .fill(raised())
                                 .rounding(6.0)
                                 .min_size(egui::vec2(w, 26.0)),
                             );
@@ -5117,7 +5199,7 @@ impl eframe::App for App {
                                 .size(14.0)
                                 .strong();
                             let btn = ui.add(egui::Button::new(text)
-                                .fill(if selected { egui::Color32::from_rgb(30, 41, 59) } else { egui::Color32::TRANSPARENT })
+                                .fill(if selected { card() } else { egui::Color32::TRANSPARENT })
                                 .min_size(egui::vec2(ui.available_width().max(120.0), 28.0))
                                 .corner_radius(6));
                             if btn.clicked() { self.selected_category = i; self.open_runner = None; self.show_whats_new = false; }
@@ -5146,7 +5228,7 @@ impl eframe::App for App {
                                     .color(if selected { egui::Color32::WHITE } else { egui::Color32::from_rgb(148, 163, 184) })
                                     .size(13.0);
                                 let btn = ui.add(egui::Button::new(text)
-                                    .fill(if selected { egui::Color32::from_rgb(30, 41, 59) } else { egui::Color32::TRANSPARENT })
+                                    .fill(if selected { card() } else { egui::Color32::TRANSPARENT })
                                     .min_size(egui::vec2(ui.available_width().max(120.0), 26.0))
                                     .corner_radius(6));
                                 if btn.clicked() { self.selected_category = i; self.open_runner = None; self.show_whats_new = false; }
@@ -5163,7 +5245,7 @@ impl eframe::App for App {
             });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(15, 23, 42)).inner_margin(24.0))
+            .frame(egui::Frame::NONE.fill(bg()).inner_margin(24.0))
             .show(ctx, |ui| {
                 if self.open_runner.is_some() {
                     let shot = self.shot.is_some();
@@ -5238,12 +5320,12 @@ impl eframe::App for App {
                                 .fill(if selected {
                                     accent()
                                 } else {
-                                    egui::Color32::from_rgb(22, 31, 48)
+                                    raised()
                                 })
                                 .stroke(if selected {
                                     egui::Stroke::NONE
                                 } else {
-                                    egui::Stroke::new(1.0, egui::Color32::from_rgb(51, 65, 85))
+                                    egui::Stroke::new(1.0, border())
                                 })
                                 .rounding(7.0)
                                 .min_size(egui::vec2(88.0, 30.0)),
@@ -5457,7 +5539,7 @@ fn settings_heading(ui: &mut egui::Ui, text: &str) {
 
 fn chip(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
     egui::Frame::NONE
-        .fill(egui::Color32::from_rgb(30, 41, 59))
+        .fill(card())
         .inner_margin(egui::Margin::symmetric(8, 3))
         .corner_radius(4)
         .show(ui, |ui| {
@@ -7803,12 +7885,12 @@ fn hex_grid_row(
                         } else if in_hit {
                             Some(egui::Color32::from_rgb(245, 158, 11))
                         } else if in_sel {
-                            Some(egui::Color32::from_rgb(51, 65, 85))
+                            Some(border())
                         } else if resp.hovered() {
                             // A hover tint is the only affordance a naked cell
                             // gets; without it the grid does not read as
                             // clickable at all.
-                            Some(egui::Color32::from_rgb(30, 41, 59))
+                            Some(card())
                         } else {
                             None
                         };
@@ -7818,7 +7900,7 @@ fn hex_grid_row(
                         let ink = if is_cur {
                             egui::Color32::BLACK
                         } else if in_hit {
-                            egui::Color32::from_rgb(15, 23, 42)
+                            bg()
                         } else {
                             byte_c
                         };
@@ -7872,9 +7954,9 @@ fn hex_grid_row(
                         } else if in_hit {
                             Some(egui::Color32::from_rgb(245, 158, 11))
                         } else if in_sel {
-                            Some(egui::Color32::from_rgb(51, 65, 85))
+                            Some(border())
                         } else if resp.hovered() && !pad {
-                            Some(egui::Color32::from_rgb(30, 41, 59))
+                            Some(card())
                         } else {
                             None
                         };
@@ -7884,7 +7966,7 @@ fn hex_grid_row(
                         let ink = if is_cur {
                             egui::Color32::BLACK
                         } else if in_hit {
-                            egui::Color32::from_rgb(15, 23, 42)
+                            bg()
                         } else if pad {
                             dim_c
                         } else {
@@ -8006,9 +8088,9 @@ fn hex_grid_view(ui: &mut egui::Ui, mut st: &mut HexState, cyan: egui::Color32, 
             .exact_width(insp_w)
             .frame(
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(15, 23, 42))
+                    .fill(bg())
                     .inner_margin(egui::Margin::same(10))
-                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(30, 41, 59))),
+                    .stroke(egui::Stroke::new(1.0, card())),
             )
             .show_inside(ui, |ui| {
                 hex_inspector_ui(ui, &mut st);
@@ -8203,7 +8285,7 @@ fn hex_inspector_ui(ui: &mut egui::Ui, st: &mut HexState) {
     let sig_w = pane_w * 0.25;
     let val_w = (pane_w - type_w - sig_w - 10.0).max(60.0);
     let row_h = ui.fonts(|f| f.row_height(&egui::FontId::monospace(10.5))) + 1.0;
-    let stripe = egui::Color32::from_rgb(17, 26, 45);
+    let stripe = raised();
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -8613,8 +8695,8 @@ fn output_console(ui: &mut egui::Ui, runner: &ToolRunner) {
     }
 
     egui::Frame::NONE
-        .fill(egui::Color32::from_rgb(7, 12, 21))
-        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(26, 37, 54)))
+        .fill(deep())
+        .stroke(egui::Stroke::new(1.0, border()))
         .corner_radius(egui::CornerRadius::same(6))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
@@ -8887,7 +8969,7 @@ fn drop_zone(ui: &mut egui::Ui, runner: &ToolRunner) {
         )
     } else {
         (
-            egui::Color32::from_rgb(10, 17, 27),
+            deep(),
             with_alpha(accent(), 70),
             1.0,
         )
@@ -8938,7 +9020,7 @@ fn hex_drop_zone(ui: &mut egui::Ui, dim: egui::Color32) {
     let rect = egui::Rect::from_center_size(avail.center(), size);
 
     let painter = ui.painter();
-    painter.rect_filled(rect, 10.0, egui::Color32::from_rgb(9, 18, 28));
+    painter.rect_filled(rect, 10.0, deep());
     painter.rect_stroke(
         rect,
         10.0,

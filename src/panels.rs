@@ -5,6 +5,7 @@
 // transcribe the original's control list and the renderer draws it.
 
 use crate::ps3lib;
+use crate::{accent, bg, border, card, raised};
 use std::collections::HashMap;
 use std::path::Path as FsPath;
 
@@ -374,9 +375,9 @@ fn check_row(
         egui::vec2(BOX, BOX),
     );
     let fill = if on {
-        egui::Color32::from_rgb(37, 99, 235)
+        accent()
     } else {
-        egui::Color32::from_rgb(30, 41, 59)
+        card()
     };
     let stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(100, 116, 139));
     if radio {
@@ -669,8 +670,8 @@ fn draw_item_w(ui: &mut egui::Ui, item: &Item, st: &mut PanelState, w_hint: Opti
                                 .color(egui::Color32::from_rgb(100, 116, 139))
                                 .size(12.0),
                         )
-                        .fill(egui::Color32::from_rgb(20, 29, 44))
-                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 51, 71)))
+                        .fill(raised())
+                        .stroke(egui::Stroke::new(1.0, border()))
                         .corner_radius(4),
                     )
                     .on_hover_text("Choose a file or folder")
@@ -731,8 +732,8 @@ fn draw_item_w(ui: &mut egui::Ui, item: &Item, st: &mut PanelState, w_hint: Opti
             // Framed like the original's multi-line box: a plain TextEdit on
             // this dark theme reads as empty space, not as a field.
             egui::Frame::NONE
-                .fill(egui::Color32::from_rgb(24, 33, 48))
-                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(71, 85, 105)))
+                .fill(raised())
+                .stroke(egui::Stroke::new(1.0, border()))
                 .corner_radius(4)
                 .inner_margin(egui::Margin::same(3))
                 .show(ui, |ui| {
@@ -746,8 +747,8 @@ fn draw_item_w(ui: &mut egui::Ui, item: &Item, st: &mut PanelState, w_hint: Opti
         }
         Item::List { id, height, rows } => {
             egui::Frame::NONE
-                .fill(egui::Color32::from_rgb(15, 23, 42))
-                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 51, 71)))
+                .fill(bg())
+                .stroke(egui::Stroke::new(1.0, border()))
                 .corner_radius(6)
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
@@ -832,8 +833,8 @@ fn draw_item_w(ui: &mut egui::Ui, item: &Item, st: &mut PanelState, w_hint: Opti
                         .color(egui::Color32::from_rgb(148, 163, 184))
                         .size(12.5),
                 )
-                .fill(egui::Color32::from_rgb(22, 32, 48))
-                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(45, 60, 82)))
+                .fill(raised())
+                .stroke(egui::Stroke::new(1.0, border()))
                 .corner_radius(5)
             };
             if ui.add_sized([primary.then_some(116.0).unwrap_or(96.0), 27.0], b).clicked() {
@@ -845,7 +846,7 @@ fn draw_item_w(ui: &mut egui::Ui, item: &Item, st: &mut PanelState, w_hint: Opti
             // stretch with it, the way the originals' frames do.
             let span = ui.available_width().max(120.0);
             egui::Frame::NONE
-                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(71, 85, 105)))
+                .stroke(egui::Stroke::new(1.0, border()))
                 .corner_radius(4)
                 .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
