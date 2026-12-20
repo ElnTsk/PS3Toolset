@@ -4761,15 +4761,36 @@ impl eframe::App for App {
                     .show_separator_line(false)
                     .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 0, right: 0, top: 0, bottom: 8 }))
                     .show_inside(ui, |ui| {
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-                        let link_col = egui::Color32::from_rgb(125, 211, 252);
+                        // Full-bleed rule: drawn across the whole sidebar
+                        // (content margin 12 px each side taken back) so it
+                        // meets the panel edges instead of stopping short.
+                        let content = ui.max_rect();
+                        let stroke_col = ui.visuals().widgets.noninteractive.bg_stroke.color;
+                        ui.painter().hline(
+                            (content.left() - 12.0)..=(content.right() + 12.0),
+                            content.top() + 6.0,
+                            egui::Stroke::new(1.0, stroke_col),
+                        );
+                        ui.add_space(14.0);
+                        ui.label(
+                            egui::RichText::new("Updated to Rust by <ElonTusk>")
+                                .color(egui::Color32::from_rgb(100, 116, 139))
+                                .size(10.0),
+                        );
+                        ui.add_space(4.0);
+                        // A proper accent button, not a 10 px text link: the
+                        // one way into Settings from the sidebar should read
+                        // as a control at a glance.
                         let settings = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new("Settings...").color(link_col).size(10.0),
+                            egui::Button::new(
+                                egui::RichText::new("Settings...")
+                                    .color(egui::Color32::from_rgb(15, 23, 42))
+                                    .size(12.0)
+                                    .strong(),
                             )
-                            .sense(egui::Sense::click()),
+                            .fill(egui::Color32::from_rgb(34, 211, 238))
+                            .rounding(6.0)
+                            .min_size(egui::vec2(ui.available_width().max(120.0), 28.0)),
                         );
                         if settings.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
