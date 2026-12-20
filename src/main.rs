@@ -2920,28 +2920,16 @@ const CHANGELOG: &[Release] = &[
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     General,
-    Updates,
-    ConsoleKeys,
     Credits,
-    FileTypes,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 5] = [
-        SettingsTab::General,
-        SettingsTab::Updates,
-        SettingsTab::ConsoleKeys,
-        SettingsTab::Credits,
-        SettingsTab::FileTypes,
-    ];
+    const ALL: [SettingsTab; 2] = [SettingsTab::General, SettingsTab::Credits];
 
     fn label(self) -> &'static str {
         match self {
             SettingsTab::General => "General",
-            SettingsTab::Updates => "Updates",
-            SettingsTab::ConsoleKeys => "Console keys",
             SettingsTab::Credits => "Credits",
-            SettingsTab::FileTypes => "File types",
         }
     }
 }
@@ -3131,11 +3119,10 @@ impl App {
             groups,
             selected_category,
             open_runner,
-            // Screenshot harness: PS3SETTINGS opens the Settings window; its
-            // value picks the tab (general, updates, keys, credits,
-            // filetypes). PS3CREDITS / PS3FILETYPES stay as aliases for the
-            // two tabs that had their own captures before. Off on a normal
-            // launch.
+            // Screenshot harness: PS3SETTINGS opens the Settings window
+            // (PS3SETTINGS=credits opens the Credits tab, anything else the
+            // General tab). PS3CREDITS / PS3FILETYPES stay as aliases. Off on
+            // a normal launch.
             show_settings: std::env::var("PS3SETTINGS").is_ok()
                 || std::env::var("PS3CREDITS").is_ok()
                 || std::env::var("PS3FILETYPES").is_ok(),
@@ -3144,12 +3131,8 @@ impl App {
                 .to_ascii_lowercase()
                 .as_str()
             {
-                "updates" => SettingsTab::Updates,
-                "keys" | "consolekeys" => SettingsTab::ConsoleKeys,
                 "credits" => SettingsTab::Credits,
-                "filetypes" => SettingsTab::FileTypes,
                 _ if std::env::var("PS3CREDITS").is_ok() => SettingsTab::Credits,
-                _ if std::env::var("PS3FILETYPES").is_ok() => SettingsTab::FileTypes,
                 _ => SettingsTab::General,
             },
             // PS3WHATSNEW does the same for the release notes.
@@ -3586,9 +3569,13 @@ impl App {
 
     /// The File types page: what is registered, what it opens, and where the
     /// two editable files live.
-    /// Settings -> General: what the footer used to say about the build.
-    fn settings_general_ui(&self, ui: &mut egui::Ui) {
+    /// Settings -> General: everything that is not the credits list - the
+    /// build lines, the console keys, the File types page and the update
+    /// status (at the bottom) - on one scrollable page. Section titles use
+    /// the same cyan as the credits section headers.
+    fn settings_general_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let muted = egui::Color32::from_rgb(100, 116, 139);
+        let section_col = egui::Color32::from_rgb(125, 211, 252);
         ui.add_space(4.0);
         for line in [
             "Updated to Rust by <ElonTusk>".to_string(),
@@ -3601,6 +3588,32 @@ impl App {
         ] {
             ui.label(egui::RichText::new(line).color(muted).size(12.0));
         }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+        self.settings_keys_ui(ui);
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new("File types")
+                .color(section_col)
+                .size(13.0)
+                .strong(),
+        );
+        ui.add_space(2.0);
+        self.file_types_ui(ui);
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new("Updates")
+                .color(section_col)
+                .size(13.0)
+                .strong(),
+        );
+        ui.add_space(2.0);
+        self.settings_updates_ui(ui, ctx);
     }
 
     /// Settings -> Updates: the update status line. Checking is automatic (the
@@ -3678,10 +3691,17 @@ impl App {
         }
     }
 
-    /// Settings -> Console keys: the session identity the Liberator runs as.
+    /// Settings -> General -> Console keys: the session identity the
+    /// Liberator runs as.
     fn settings_keys_ui(&mut self, ui: &mut egui::Ui) {
         let muted = egui::Color32::from_rgb(100, 116, 139);
         let good = egui::Color32::from_rgb(134, 239, 172);
+        ui.label(
+            egui::RichText::new("Console keys")
+                .color(egui::Color32::from_rgb(125, 211, 252))
+                .size(13.0)
+                .strong(),
+        );
         ui.add_space(4.0);
         let keys_text = match &self.identity {
             Some(id) => id.footer_line(),
@@ -4771,33 +4791,43 @@ impl eframe::App for App {
                             content.top() + 6.0,
                             egui::Stroke::new(1.0, stroke_col),
                         );
-                        ui.add_space(14.0);
+                        ui.add_space(12.0);
+                        // Same colours as the What's New button above: sidebar
+                        // dark fill, light strong text. The centring needs a
+                        // center-aligned child layout - a plain add() in this
+                        // left-aligned column pins the text to the left edge.
+                        let w = ui.available_width().max(120.0);
+                        let mut clicked = false;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(w, 28.0),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                let settings = ui.add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Settings...")
+                                            .color(egui::Color32::from_rgb(226, 232, 240))
+                                            .size(12.0)
+                                            .strong(),
+                                    )
+                                    .fill(egui::Color32::from_rgb(22, 31, 48))
+                                    .rounding(6.0)
+                                    .min_size(egui::vec2(w, 28.0)),
+                                );
+                                if settings.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                clicked = settings.clicked();
+                            },
+                        );
+                        if clicked {
+                            self.show_settings = true;
+                        }
+                        ui.add_space(6.0);
                         ui.label(
                             egui::RichText::new("Updated to Rust by <ElonTusk>")
                                 .color(egui::Color32::from_rgb(100, 116, 139))
                                 .size(10.0),
                         );
-                        ui.add_space(4.0);
-                        // A proper accent button, not a 10 px text link: the
-                        // one way into Settings from the sidebar should read
-                        // as a control at a glance.
-                        let settings = ui.add(
-                            egui::Button::new(
-                                egui::RichText::new("Settings...")
-                                    .color(egui::Color32::from_rgb(15, 23, 42))
-                                    .size(12.0)
-                                    .strong(),
-                            )
-                            .fill(egui::Color32::from_rgb(34, 211, 238))
-                            .rounding(6.0)
-                            .min_size(egui::vec2(ui.available_width().max(120.0), 28.0)),
-                        );
-                        if settings.hovered() {
-                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if settings.clicked() {
-                            self.show_settings = true;
-                        }
                     });
 
                 // The group list is taller than a 700 px window once every
@@ -4966,20 +4996,17 @@ impl eframe::App for App {
                     // jump when the reader switches between them.
                     ui.set_min_height(470.0);
                     match self.settings_tab {
-                        SettingsTab::General => self.settings_general_ui(ui),
-                        SettingsTab::Updates => self.settings_updates_ui(ui, ctx),
-                        SettingsTab::ConsoleKeys => self.settings_keys_ui(ui),
+                        SettingsTab::General => {
+                            egui::ScrollArea::vertical()
+                                .id_salt("settings_general_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| self.settings_general_ui(ui, ctx));
+                        }
                         SettingsTab::Credits => {
                             egui::ScrollArea::vertical()
                                 .id_salt("settings_credits_scroll")
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| self.credits_ui(ui));
-                        }
-                        SettingsTab::FileTypes => {
-                            egui::ScrollArea::vertical()
-                                .id_salt("settings_filetypes_scroll")
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| self.file_types_ui(ui));
                         }
                     }
                 });
