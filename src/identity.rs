@@ -152,7 +152,10 @@ pub fn check_psn_id(input: &str) -> Result<String, String> {
     if hex.chars().all(|c| c == first) {
         return Err("Every digit is the same - that is a placeholder, not a PSN id.".into());
     }
-    Ok(hex)
+    // The PSN id is shown upper-case everywhere it surfaces (footer line,
+    // prompts, reports). hex_encode-style lowercasing made it read lower-case
+    // for no reason.
+    Ok(hex.to_ascii_uppercase())
 }
 
 /// Largest file accepted as an `eid_root_key`. The real one is 48 bytes; a
@@ -445,8 +448,8 @@ mod tests {
 
     #[test]
     fn a_psn_id_is_sixteen_hex_digits() {
-        assert_eq!(check_psn_id("0123456789abcdef").unwrap(), "0123456789abcdef");
-        assert_eq!(check_psn_id("0123 4567 89AB CDEF").unwrap(), "0123456789abcdef");
+        assert_eq!(check_psn_id("0123456789abcdef").unwrap(), "0123456789ABCDEF");
+        assert_eq!(check_psn_id("0123 4567 89AB CDEF").unwrap(), "0123456789ABCDEF");
         assert!(check_psn_id("0123456789abcde").is_err());
         assert!(check_psn_id("0123456789abcdef0").is_err());
         assert!(check_psn_id("0123456789abcdeg").is_err());
@@ -463,7 +466,7 @@ mod tests {
         assert!(f.ready());
         assert!(f.eid_status().unwrap().ok);
         assert!(f.psn_status().unwrap().ok);
-        assert_eq!(f.commit().unwrap().psn, "0123456789abcdef");
+        assert_eq!(f.commit().unwrap().psn, "0123456789ABCDEF");
 
         f.psn = "1234".into();
         assert!(!f.ready());
@@ -486,6 +489,9 @@ mod tests {
             psn: "0123456789abcdef".into(),
         };
         assert_eq!(id.footer_line(), "keys 00112233... / psn 0123...");
+        // The stored id keeps its case through the footer.
+        let up = Identity { eid: check_eid_root_key(KEY32).unwrap(), psn: "0123456789ABCDEF".into() };
+        assert_eq!(up.footer_line(), "keys 00112233... / psn 0123...");
     }
 
     #[test]

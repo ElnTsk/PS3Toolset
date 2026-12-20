@@ -823,7 +823,7 @@ fn draw_item_w(ui: &mut egui::Ui, item: &Item, st: &mut PanelState, w_hint: Opti
                         .size(12.5)
                         .strong(),
                 )
-                .fill(egui::Color32::from_rgb(34, 211, 238))
+                .fill(crate::accent())
                 .stroke(egui::Stroke::NONE)
                 .corner_radius(5)
             } else {
@@ -1009,7 +1009,7 @@ pub fn show_panel(ui: &mut egui::Ui, spec: &PanelSpec, st: &mut PanelState) {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.label(
             egui::RichText::new("PS3")
-                .color(egui::Color32::from_rgb(34, 211, 238))
+                .color(crate::accent())
                 .size(17.0)
                 .strong(),
         );
