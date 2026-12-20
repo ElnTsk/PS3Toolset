@@ -3313,6 +3313,21 @@ impl App {
             .unwrap_or_else(lang_load);
         lang::set(lang_ix);
         apply_theme_style(ctx);
+        // Self-heal stale file associations on launch: if the registered
+        // handlers point at another copy of the exe, repoint them at this one
+        // straight away instead of waiting for a manual Scan folder. The scan
+        // only rewrites entries that are already registered - it never claims
+        // defaults. Skipped for the TEST build and for dev binaries run out of
+        // a target\ folder, so a test copy can never steal the association.
+        if !update::TEST_BUILD {
+            let exe = assoc::exe_path();
+            let dev_path = exe
+                .components()
+                .any(|c| c.as_os_str().eq_ignore_ascii_case("target"));
+            if !dev_path && assoc::is_stale() {
+                let _ = assoc::scan_and_repair(&exe);
+            }
+        }
         let tools = all_tools();
         let mut cats: Vec<&'static str> = Vec::new();
         for t in &tools {
