@@ -565,7 +565,7 @@ fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn F
         "gui:" => native_launch_gui(func, progress),
         "tool_count" => Ok(format!("{}", all_tools().len())),
         "make_fself" | "eboot_resign" | "eboot_decrypt" | "eboot_info" | "eboot_fw_list" | "eboot_fw_resign" | "eboot_string_patch" | "get_symbols" | "get_console_id" | "edat_decrypt" | "edat_inspect" | "edat_klic_list" | "edat_license" | "klic_brute" | "edat_brute" | "eboot_brute" | "self_decrypt" | "np_free_resign" | "pfd_resign" | "ps1_memcard" | "ps2classic_crypt" => native_eboot_tools(func, args, progress),
-        "sfo_print" | "sfo_edit" | "sfb_parse" | "sfb_edit" | "pkg_info" | "pkg_view" | "pkg_extract" | "rap_to_klic" | "pkg_contentid" | "file_split" | "file_join" | "compare_elf" | "pup_extract" | "iso_extract" | "iso_inspect" | "psarc_extract" | "psarc_list" | "psarc_pack" | "archive_extract" | "dirsplit" | "pkg_build" | "hex_view" | "hard_link" | "hdd_browse" | "fat32_format" | "pup_view" | "registry_read" | "rif_to_rap" | "rap_to_klic_file" | "iso_build" | "pkg_finalize" => native_pkg_tools(func, args, progress),
+        "sfo_print" | "sfo_edit" | "sfb_parse" | "sfb_edit" | "lic_dat_edit" | "pkg_info" | "pkg_view" | "pkg_extract" | "rap_to_klic" | "pkg_contentid" | "file_split" | "file_join" | "compare_elf" | "pup_extract" | "iso_extract" | "iso_inspect" | "psarc_extract" | "psarc_list" | "psarc_pack" | "archive_extract" | "dirsplit" | "pkg_build" | "hex_view" | "hard_link" | "hdd_browse" | "fat32_format" | "pup_view" | "registry_read" | "rif_to_rap" | "rap_to_klic_file" | "iso_build" | "pkg_finalize" => native_pkg_tools(func, args, progress),
         "ftp_client_op" | "ftp_sync" | "net_serve" | "ps3netsrv_serve" | "mmras_client_op" | "mmras_serve" | "web_temp" | "web_debug" | "netsrv_merge" | "cheat_read" | "cover_upload" | "mmtm_install" | "dex_mount" | "bdemu_read" | "games_database" | "game_updates" | "game_integrity" => native_net_tools(func, args, progress),
         "bruteforce_save" | "bsd_patch" | "bsd_apply" | "bsd_global" | "bsd_games" | "bsd_unlock" | "retroxmb_create" | "psp2ps3_convert" | "pbp_unpack" | "create_ps3_extra" | "xmb_xml_gen" | "pbp_pack" => native_save_media_tools(func, args, progress),
         _ if func.starts_with("exe:") => native_launch_exe(func, args, progress),
@@ -1496,6 +1496,13 @@ fn native_pkg_tools(func: &str, args: &[String], progress: &dyn Fn(u32, &str)) -
             let version = args.get(3).map(|s| s.as_str()).unwrap_or("");
             ps3lib::sfb_edit(Path::new(path), title, hybrid, version, Some(progress)).map_err(err)
         }
+        "lic_dat_edit" => {
+            let path = args.first().ok_or("Missing LIC.DAT path")?;
+            let title = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let sku = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let content = args.get(3).map(|s| s.as_str()).unwrap_or("");
+            ps3lib::licdat_edit(Path::new(path), title, sku, content, Some(progress)).map_err(err)
+        }
         "pkg_info" => {
             let path = args.first().ok_or("Missing PKG path")?;
             ps3lib::pkg_info(Path::new(path)).map_err(err)
@@ -2095,13 +2102,21 @@ fn all_tools() -> Vec<ToolDef> {
                 FieldDef { label: "PSARC file", kind: FieldKind::File(&[("PSARC", "*.psarc *.mself")]) },
                 FieldDef { label: "Output dir", kind: FieldKind::Dir },
             ]},
-        ToolDef { name: "Disc SFB Editor", desc: "Read/edit PS3_DISC.SFB (blank or - keeps a field; missing file = create)", category: "ISO", color: cyan,
+        ToolDef { name: "Disc SFB Editor", desc: "Read/edit PS3_DISC.SFB (blank or - keeps a field; missing file = create)", category: "Disc Files", color: cyan,
             native_func: "sfb_edit",
             fields: vec![
                 FieldDef { label: "PS3_DISC.SFB", kind: FieldKind::File(sfb_filter) },
                 FieldDef { label: "Title ID (e.g. BLUS30001; blank/- keeps)", kind: FieldKind::Entry },
                 FieldDef { label: "Hybrid flags (e.g. gu; blank/- keeps)", kind: FieldKind::Entry },
                 FieldDef { label: "Version (e.g. 01.00; blank/- keeps)", kind: FieldKind::Entry },
+            ]},
+        ToolDef { name: "LIC.DAT Editor", desc: "Read/create/edit PS3_GAME/LICDIR/LIC.DAT disc licences (blank or - keeps a field; missing file = create)", category: "Disc Files", color: cyan,
+            native_func: "lic_dat_edit",
+            fields: vec![
+                FieldDef { label: "LIC.DAT file", kind: FieldKind::File(&[("LIC.DAT", "LIC.DAT;*.dat"), ("All files", "*.*")]) },
+                FieldDef { label: "Title ID (e.g. BLES01623; blank/- keeps)", kind: FieldKind::Entry },
+                FieldDef { label: "SKU ID (e.g. UP0002-BLES01623_00-...-E001; blank/- keeps)", kind: FieldKind::Entry },
+                FieldDef { label: "Content ID (e.g. UP0002-BLES01623_00-...; blank/- keeps)", kind: FieldKind::Entry },
             ]},
         ToolDef { name: "PSISO Tool", desc: "Build a PS3 ISO from a game folder", category: "ISO", color: cyan,
             native_func: "iso_build",

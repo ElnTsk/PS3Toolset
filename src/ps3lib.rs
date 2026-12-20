@@ -414,38 +414,122 @@ fn pkg_select_key(hdr: &PkgHeader) -> &'static [u8; 16] {
     if hdr.pkg_type == 2 { &PKG_PSP_KEY } else { &PKG_PS3_KEY }
 }
 
-fn pkg_decrypt_sha1(counter: &mut [u8], data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    let mut pos = 0;
-    while pos < data.len() {
+/// Worker threads for a CTR transform over `len` bytes: one per 256 KiB of
+/// data, capped at the machine's parallelism. Small buffers stay on the
+/// calling thread, where the spawn cost would outweigh the work.
+fn ctr_workers(len: usize) -> usize {
+    const MIN_PER_WORKER: usize = 256 * 1024;
+    if len < 2 * MIN_PER_WORKER {
+        return 1;
+    }
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    cores.min(len / MIN_PER_WORKER).max(1)
+}
+
+/// XOR `input` with the SHA1 counter keystream, one 16-byte block at a time.
+/// Sequential; big buffers are split at block boundaries by the caller.
+fn sha1_ctr_xor(counter: &mut [u8], input: &[u8], output: &mut [u8]) {
+    let mut pos = 0usize;
+    while pos < input.len() {
         let hash = Sha1::digest(&counter[..]);
-        let keystream = &hash[..16];
-        let chunk_len = std::cmp::min(16, data.len() - pos);
-        for i in 0..chunk_len {
-            out.push(data[pos + i] ^ keystream[i]);
+        let n = std::cmp::min(16, input.len() - pos);
+        for i in 0..n {
+            output[pos + i] = input[pos + i] ^ hash[i];
         }
-        pos += chunk_len;
+        pos += n;
         pkg_advance_counter(counter, 1);
     }
+}
+
+fn pkg_decrypt_sha1(counter: &mut [u8], data: &[u8]) -> Vec<u8> {
+    let blocks = (data.len() + 15) / 16;
+    let workers = if blocks > 1 { ctr_workers(data.len()) } else { 1 };
+    let mut out = vec![0u8; data.len()];
+    if workers <= 1 {
+        sha1_ctr_xor(counter, data, &mut out);
+        return out;
+    }
+    // The keystream block depends only on the counter, and a 16-byte block
+    // boundary is always a whole number of SHA1-CTR steps, so a slice's
+    // starting counter is the base advanced by its block offset - the same
+    // bytes as running the stream straight through, just on several threads.
+    let blocks_per = (blocks + workers - 1) / workers;
+    let bytes_per = blocks_per * 16;
+    let base = counter.to_vec();
+    std::thread::scope(|scope| {
+        let mut start_block = 0usize;
+        for (in_chunk, out_chunk) in data.chunks(bytes_per).zip(out.chunks_mut(bytes_per)) {
+            let mut c = base.clone();
+            pkg_advance_counter(&mut c, start_block as u64);
+            scope.spawn(move || sha1_ctr_xor(&mut c, in_chunk, out_chunk));
+            start_block += blocks_per;
+        }
+    });
+    pkg_advance_counter(counter, blocks as u64);
     out
+}
+
+/// AES-CTR over one slice with the pkg counter convention: the 16-byte
+/// counter's low four bytes count up big-endian, one per 16-byte block.
+/// Blocks go through `encrypt_blocks` in batches so the AES-NI backend runs
+/// several at a time. Sequential; large buffers split across threads as above.
+fn aes_ctr_xor(cipher: &Aes128, counter: &mut [u8], input: &[u8], output: &mut [u8]) {
+    use aes::cipher::Block;
+    const BATCH: usize = 512;
+    let mut blocks: Vec<Block<Aes128>> = vec![Block::<Aes128>::default(); BATCH];
+    let mut pos = 0usize;
+    while pos < input.len() {
+        let left = (input.len() - pos + 15) / 16;
+        let n = left.min(BATCH);
+        for b in blocks.iter_mut().take(n) {
+            b.copy_from_slice(&counter[..16]);
+            pkg_advance_counter(counter, 1);
+        }
+        cipher.encrypt_blocks(&mut blocks[..n]);
+        for i in 0..n {
+            let at = pos + i * 16;
+            let len = std::cmp::min(16, input.len() - at);
+            let ks: &[u8] = &blocks[i];
+            let mut j = 0usize;
+            while j + 8 <= len {
+                let a = u64::from_le_bytes(input[at + j..at + j + 8].try_into().unwrap());
+                let k = u64::from_le_bytes(ks[j..j + 8].try_into().unwrap());
+                output[at + j..at + j + 8].copy_from_slice(&(a ^ k).to_le_bytes());
+                j += 8;
+            }
+            while j < len {
+                output[at + j] = input[at + j] ^ ks[j];
+                j += 1;
+            }
+        }
+        pos += n * 16;
+    }
 }
 
 fn pkg_decrypt_aes(hdr: &PkgHeader, counter: &mut [u8], data: &[u8]) -> Vec<u8> {
     let key = pkg_select_key(hdr);
     let cipher = Aes128::new(key.into());
-    let mut out = Vec::with_capacity(data.len());
-    let mut pos = 0;
-    while pos < data.len() {
-        let mut block = [0u8; 16];
-        block.copy_from_slice(&counter[..16]);
-        cipher.encrypt_block((&mut block).into());
-        let chunk_len = std::cmp::min(16, data.len() - pos);
-        for i in 0..chunk_len {
-            out.push(data[pos + i] ^ block[i]);
-        }
-        pos += chunk_len;
-        pkg_advance_counter(counter, 1);
+    let blocks = (data.len() + 15) / 16;
+    let workers = if blocks > 1 { ctr_workers(data.len()) } else { 1 };
+    let mut out = vec![0u8; data.len()];
+    if workers <= 1 {
+        aes_ctr_xor(&cipher, counter, data, &mut out);
+        return out;
     }
+    let blocks_per = (blocks + workers - 1) / workers;
+    let bytes_per = blocks_per * 16;
+    let base = counter.to_vec();
+    let cipher_ref = &cipher;
+    std::thread::scope(|scope| {
+        let mut start_block = 0usize;
+        for (in_chunk, out_chunk) in data.chunks(bytes_per).zip(out.chunks_mut(bytes_per)) {
+            let mut c = base.clone();
+            pkg_advance_counter(&mut c, start_block as u64);
+            scope.spawn(move || aes_ctr_xor(cipher_ref, &mut c, in_chunk, out_chunk));
+            start_block += blocks_per;
+        }
+    });
+    pkg_advance_counter(counter, blocks as u64);
     out
 }
 
@@ -572,50 +656,167 @@ pub fn pkg_extract(
     if let Some(cb) = &progress { cb(0, &format!("Content ID: {}", content_id)); }
 
     let entries = pkg_read_entries(&mut f, &hdr)?;
-    let total_count = entries.len();
-    let mut extracted = Vec::new();
-    let chunk_size: usize = 1024 * 1024;
+    drop(f);
 
-    for (idx, entry) in entries.iter().enumerate() {
-        // Names come from inside the package. `safe_join` keeps them under
-        // `out_base` no matter what they claim to be.
-        let out_path = safe_join(&out_base, &entry.name)?;
-
+    // Every output path is resolved and checked under `out_base` before any
+    // file is created; directories exist before the workers start so no two
+    // threads race to make the same one.
+    let mut out_paths: Vec<PathBuf> = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let p = safe_join(&out_base, &entry.name)?;
         if entry.is_dir {
-            fs::create_dir_all(&out_path)?;
-            continue;
-        }
-        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(&p)?;
+        } else if let Some(parent) = p.parent() {
             fs::create_dir_all(parent)?;
         }
+        out_paths.push(p);
+    }
 
-        let mut counter = pkg_build_counter(&hdr);
-        pkg_advance_counter(&mut counter, entry.file_offset / 16);
-
-        let mut out_file = fs::File::create(&out_path)?;
-        let mut remaining = entry.file_size;
-        let mut file_pos = hdr.data_offset + entry.file_offset;
-
-        while remaining > 0 {
-            let to_read = std::cmp::min(remaining as usize, chunk_size);
-            let mut buf = vec![0u8; to_read];
-            f.seek(SeekFrom::Start(file_pos))?;
-            f.read_exact(&mut buf)?;
-
-            let dec = if hdr.revision == 0 {
-                pkg_decrypt_sha1(&mut counter, &buf)
-            } else {
-                pkg_decrypt_aes(&hdr, &mut counter, &buf)
-            };
-
-            out_file.write_all(&dec)?;
-            remaining -= to_read as u64;
-            file_pos += to_read as u64;
+    const SLICE: usize = 1024 * 1024;
+    struct SliceJob {
+        entry: usize,
+        off: usize,
+        len: usize,
+        block: u64,
+    }
+    let mut jobs: Vec<SliceJob> = Vec::new();
+    let mut remaining: Vec<std::sync::atomic::AtomicUsize> = Vec::with_capacity(entries.len());
+    let mut file_count = 0usize;
+    let mut extracted: Vec<String> = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        remaining.push(std::sync::atomic::AtomicUsize::new(0));
+        if e.is_dir { continue; }
+        file_count += 1;
+        extracted.push(e.name.clone());
+        let size = e.file_size as usize;
+        let mut off = 0usize;
+        let mut n = 0usize;
+        while off < size {
+            let len = std::cmp::min(SLICE, size - off);
+            jobs.push(SliceJob {
+                entry: i,
+                off,
+                len,
+                block: (e.file_offset + off as u64) / 16,
+            });
+            off += len;
+            n += 1;
         }
+        remaining[i].store(n, std::sync::atomic::Ordering::Relaxed);
+    }
 
-        extracted.push(entry.name.clone());
-        if let Some(cb) = &progress {
-            cb(((idx + 1) as u32 * 100) / std::cmp::max(total_count as u32, 1), &entry.name);
+    if file_count > 0 {
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let first_err: std::sync::Mutex<Option<io::Error>> = std::sync::Mutex::new(None);
+        let record_err = |e: io::Error| {
+            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut slot) = first_err.lock() {
+                if slot.is_none() { *slot = Some(e); }
+            }
+        };
+
+        // Pass 1: create (truncate) every output file, in parallel. The
+        // per-file metadata cost was the largest single piece of a serial
+        // extract, and it overlaps across workers.
+        let next_create = std::sync::atomic::AtomicUsize::new(0);
+        let create_loop = || {
+            loop {
+                if failed.load(std::sync::atomic::Ordering::Relaxed) { break; }
+                let i = next_create.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= entries.len() { break; }
+                if entries[i].is_dir { continue; }
+                if let Err(e) = fs::File::create(&out_paths[i]) {
+                    record_err(e);
+                    break;
+                }
+            }
+        };
+
+        // Pass 2: read a slice, decrypt it with its own stream block, write it
+        // at the slice offset. Slices of one file are disjoint positional
+        // writes, and the stream block depends only on the file offset, so
+        // every slice is independent of the others.
+        let next_job = std::sync::atomic::AtomicUsize::new(0);
+        let done_files = std::sync::atomic::AtomicUsize::new(0);
+        let cipher = if hdr.revision == 0 {
+            None
+        } else {
+            Some(Aes128::new(pkg_select_key(&hdr).into()))
+        };
+        let extract_loop = |report: bool, cb: Option<&dyn Fn(u32, &str)>| {
+            let mut src: Option<fs::File> = None;
+            loop {
+                if failed.load(std::sync::atomic::Ordering::Relaxed) { break; }
+                let ji = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if ji >= jobs.len() { break; }
+                let job = &jobs[ji];
+                let entry = &entries[job.entry];
+                let res: io::Result<()> = (|| {
+                    if src.is_none() {
+                        src = Some(fs::File::open(path)?);
+                    }
+                    let file = src.as_mut().unwrap();
+                    file.seek(SeekFrom::Start(hdr.data_offset + entry.file_offset + job.off as u64))?;
+                    let mut buf = vec![0u8; job.len];
+                    file.read_exact(&mut buf)?;
+                    let mut counter = pkg_build_counter(&hdr);
+                    pkg_advance_counter(&mut counter, job.block);
+                    let mut dec = vec![0u8; job.len];
+                    match &cipher {
+                        Some(c) => aes_ctr_xor(c, &mut counter, &buf, &mut dec),
+                        None => sha1_ctr_xor(&mut counter, &buf, &mut dec),
+                    }
+                    let dst = fs::OpenOptions::new().write(true).open(&out_paths[job.entry])?;
+                    write_at_all(&dst, &dec, job.off as u64)
+                })();
+                match res {
+                    Ok(()) => {
+                        let rem = remaining[job.entry]
+                            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel) - 1;
+                        if rem == 0 {
+                            let done = done_files
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            if report {
+                                if let Some(cb) = cb {
+                                    let pct = (done * 100) / file_count.max(1);
+                                    cb(pct as u32, &entry.name);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        record_err(e);
+                        break;
+                    }
+                }
+            }
+        };
+
+        let workers = cores.min(32).max(1);
+        if workers <= 1 {
+            create_loop();
+            if !failed.load(std::sync::atomic::Ordering::Relaxed) {
+                extract_loop(true, progress);
+            }
+        } else {
+            std::thread::scope(|scope| {
+                for _ in 0..workers - 1 {
+                    scope.spawn(|| create_loop());
+                }
+                create_loop();
+            });
+            if !failed.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::scope(|scope| {
+                    for _ in 0..workers - 1 {
+                        scope.spawn(|| extract_loop(false, None));
+                    }
+                    extract_loop(true, progress);
+                });
+            }
+        }
+        if let Some(e) = first_err.into_inner().ok().flatten() {
+            return Err(e);
         }
     }
     if let Some(cb) = &progress { cb(100, &format!("Done -- {} files", extracted.len())); }
@@ -1521,6 +1722,42 @@ pub fn dirsplit(game_dir: &Path, split_size: &str, progress: Option<&dyn Fn(u32,
 
 fn align16(n: usize) -> usize { (n + 0x0F) & !0x0F }
 
+/// Positional write: write `data` at absolute `off` without moving the
+/// handle's file pointer, so worker threads can fill disjoint ranges of the
+/// output through one shared handle.
+#[cfg(windows)]
+fn write_at_all(f: &fs::File, mut data: &[u8], mut off: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !data.is_empty() {
+        let n = f.seek_write(data, off)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "short positional write"));
+        }
+        data = &data[n..];
+        off += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_at_all(f: &fs::File, mut data: &[u8], mut off: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    while !data.is_empty() {
+        let n = f.write_at(data, off)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "short positional write"));
+        }
+        data = &data[n..];
+        off += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
+fn write_at_all(_f: &fs::File, _data: &[u8], _off: u64) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "positional writes are not supported on this platform"))
+}
+
 fn pkg_sha1_ctr_encrypt(iv_16: &[u8], data: &[u8]) -> Vec<u8> {
     let mut counter = vec![0u8; 64];
     counter[0..8].copy_from_slice(&iv_16[0..8]);
@@ -1662,15 +1899,25 @@ pub fn pkg_build_cid(folder: &Path, output_path: Option<&Path>, cid_override: Op
     let mut qa = Sha1::new();
     let total_file_bytes: u64 = files.iter().filter(|f| (f.flags & 0xFF) != T_DIR).map(|f| f.size).sum();
     let mut hashed = 0u64;
+    // One 1 MiB buffer for the whole pass, not one per file: 5,000 files used
+    // to zero and free 5 GiB of scratch on the way through. Files that fit in
+    // a single read go through fs::read - one open and one read instead of
+    // read-then-EOF.
+    let mut buf = vec![0u8; WRITE_CHUNK];
     for f in &files {
         if (f.flags & 0xFF) == T_DIR { continue; }
-        let mut fp = fs::File::open(&f.path)?;
-        let mut buf = vec![0u8; WRITE_CHUNK];
-        loop {
-            let n = fp.read(&mut buf)?;
-            if n == 0 { break; }
-            qa.update(&buf[..n]);
-            hashed += n as u64;
+        if f.size <= WRITE_CHUNK as u64 {
+            let data = fs::read(&f.path)?;
+            hashed += data.len() as u64;
+            qa.update(&data);
+        } else {
+            let mut fp = fs::File::open(&f.path)?;
+            loop {
+                let n = fp.read(&mut buf)?;
+                if n == 0 { break; }
+                qa.update(&buf[..n]);
+                hashed += n as u64;
+            }
         }
         if let Some(cb) = &progress {
             cb((hashed * 25 / total_file_bytes.max(1)) as u32, &format!("Hashing: {}", f.name));
@@ -1723,32 +1970,140 @@ pub fn pkg_build_cid(folder: &Path, output_path: Option<&Path>, cid_override: Op
     counter[8..16].copy_from_slice(&qa_digest[0..8]);
     counter[16..24].copy_from_slice(&qa_digest[8..16]);
     counter[24..32].copy_from_slice(&qa_digest[8..16]);
+    let stream_base = counter.clone();
 
     out.write_all(&pkg_decrypt_sha1(&mut counter, &entry_table))?;
     out.write_all(&pkg_decrypt_sha1(&mut counter, &name_block))?;
 
-    let mut packed = 0u64;
-    for f in &files {
+    // The data section is the same counter stream continued, and every file
+    // starts on a 16-byte block boundary, so a file slice's keystream depends
+    // only on its block offset in the stream. That lets slices of different
+    // files be encrypted and written at their absolute offsets in parallel;
+    // the bytes are identical to running the stream straight through.
+    struct PackItem {
+        idx: usize,
+        path: PathBuf,
+        in_off: u64,
+        read_len: usize,
+        len: usize,
+        block: u64,
+        out_off: u64,
+    }
+    const PACK_SLICE: usize = 2 * 1024 * 1024;
+    let mut items: Vec<PackItem> = Vec::new();
+    let mut specials: Vec<(usize, Vec<u8>, u64, u64)> = Vec::new();
+    let mut stream_block: u64 = (entry_table.len() as u64 + name_block.len() as u64) / 16;
+    let mut out_off: u64 = 0x140 + entry_table.len() as u64 + name_block.len() as u64;
+    let mut total_stream: u64 = 0;
+    for (i, f) in files.iter().enumerate() {
         if (f.flags & 0xFF) == T_DIR { continue; }
-        let raw = fs::read(&f.path)?;
-        let mut chunk = if (f.flags & 0xFF) == T_NPDRM {
-            pkg_eboot_inject(&raw, &content_id)
+        let chunk_len = align16(f.size as usize);
+        total_stream += chunk_len as u64;
+        if (f.flags & 0xFF) == T_NPDRM {
+            // EBOOT injection rewrites the whole file; it is one file, so it
+            // is done here and the stream arithmetic stays uniform.
+            let raw = fs::read(&f.path)?;
+            let mut chunk = pkg_eboot_inject(&raw, &content_id);
+            chunk.resize(chunk_len, 0);
+            specials.push((i, chunk, stream_block, out_off));
         } else {
-            raw
-        };
-        // Pad to the entry's aligned size in the SAME buffer: the data section
-        // is one continuous CTR stream and every file is 16-aligned, so data
-        // and padding must share block boundaries (not separate crypt calls).
-        chunk.resize(align16(f.size as usize), 0);
-        out.write_all(&pkg_decrypt_sha1(&mut counter, &chunk))?;
-        packed += f.size;
-        if let Some(cb) = &progress {
-            let pct = 30 + (packed * 70 / total_file_bytes.max(1)) as u32;
-            cb(pct.min(99), &f.name);
+            let mut off = 0usize;
+            while off < chunk_len {
+                let len = std::cmp::min(PACK_SLICE, chunk_len - off);
+                items.push(PackItem {
+                    idx: i,
+                    path: f.path.clone(),
+                    in_off: off as u64,
+                    read_len: std::cmp::min(len, (f.size as usize).saturating_sub(off)),
+                    len,
+                    block: stream_block + (off / 16) as u64,
+                    out_off: out_off + off as u64,
+                });
+                off += len;
+            }
         }
+        stream_block += (chunk_len / 16) as u64;
+        out_off += chunk_len as u64;
     }
 
-    out.write_all(&[0u8; 0x60])?;
+    let done_bytes = std::sync::atomic::AtomicU64::new(0);
+    let report = |packed: u64, name: &str| {
+        if let Some(cb) = &progress {
+            let pct = 30 + (packed * 70 / total_stream.max(1)) as u32;
+            cb(pct.min(99), name);
+        }
+    };
+
+    for (i, chunk, block, at) in &specials {
+        let mut c = stream_base.clone();
+        pkg_advance_counter(&mut c, *block);
+        let enc = pkg_decrypt_sha1(&mut c, chunk);
+        write_at_all(&out, &enc, *at)?;
+        let packed = done_bytes.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed)
+            + chunk.len() as u64;
+        report(packed, &files[*i].name);
+    }
+
+    let run_item = |it: &PackItem| -> io::Result<()> {
+        let mut buf = vec![0u8; it.len];
+        if it.read_len > 0 {
+            let mut src = fs::File::open(&it.path)?;
+            src.seek(SeekFrom::Start(it.in_off))?;
+            src.read_exact(&mut buf[..it.read_len])?;
+        }
+        let mut c = stream_base.clone();
+        pkg_advance_counter(&mut c, it.block);
+        let mut enc = vec![0u8; it.len];
+        sha1_ctr_xor(&mut c, &buf, &mut enc);
+        write_at_all(&out, &enc, it.out_off)
+    };
+
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let first_err: std::sync::Mutex<Option<io::Error>> = std::sync::Mutex::new(None);
+    let work_loop = |report_progress: bool, cb: Option<&dyn Fn(u32, &str)>| {
+        loop {
+            if failed.load(std::sync::atomic::Ordering::Relaxed) { break; }
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= items.len() { break; }
+            let it = &items[i];
+            match run_item(it) {
+                Ok(()) => {
+                    let packed = done_bytes.fetch_add(it.len as u64, std::sync::atomic::Ordering::Relaxed)
+                        + it.len as u64;
+                    if report_progress {
+                        if let Some(cb) = cb {
+                            let pct = 30 + (packed * 70 / total_stream.max(1)) as u32;
+                            cb(pct.min(99), &files[it.idx].name);
+                        }
+                    }
+                }
+                Err(e) => {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if let Ok(mut slot) = first_err.lock() {
+                        if slot.is_none() { *slot = Some(e); }
+                    }
+                    break;
+                }
+            }
+        }
+    };
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+        .min(items.len().max(1)).min(32).max(1);
+    if workers <= 1 {
+        work_loop(true, progress);
+    } else {
+        std::thread::scope(|scope| {
+            for _ in 0..workers - 1 {
+                scope.spawn(|| work_loop(false, None));
+            }
+            work_loop(true, progress);
+        });
+    }
+    if let Some(e) = first_err.into_inner().ok().flatten() {
+        return Err(e);
+    }
+    write_at_all(&out, &[0u8; 0x60], out_off)?;
     if let Some(cb) = &progress { cb(100, &format!("Done -- {}", out_path.display())); }
     Ok(format!("PKG built: {}  ({} items, {} bytes)", out_path.display(), nfiles, package_size))
 }
@@ -4357,17 +4712,25 @@ pub fn fat32_format(drive: &str, cluster_str: &str) -> io::Result<String> {
 // â”€â”€ Games Database â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 pub fn games_database(search: &str) -> io::Result<String> {
-    // The database ships next to the toolset in a `tools` subfolder, but a build
-    // run from target\release has no tools dir and the desktop copy sits beside
-    // one. Look in every place the original looks, then fall back to the exe dir
-    // and the working directory before giving up.
+    // The database used to ship beside the exe in an Aldostools `tools`
+    // subfolder. It now lives in the roaming data folder (it is the same file
+    // the app writes for its own data), with the old locations kept as
+    // fallbacks for anyone still carrying the legacy tree.
     let exe_dir = std::env::current_exe().ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
         .unwrap_or_default();
     let cwd = std::env::current_dir().unwrap_or_default();
     let names = ["PS3GDB.txt", "PS3_Games_Database.txt", "gamedb.txt"];
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if let Some(r) = crate::assoc::roaming() {
+        bases.push(r);
+    }
+    bases.push(exe_dir.join("tools"));
+    bases.push(exe_dir.clone());
+    bases.push(cwd.join("tools"));
+    bases.push(cwd.clone());
     let mut db_paths: Vec<PathBuf> = Vec::new();
-    for base in [exe_dir.join("tools"), exe_dir.clone(), cwd.join("tools"), cwd.clone()] {
+    for base in bases {
         for n in names { db_paths.push(base.join(n)); }
     }
     for db_path in &db_paths {
@@ -4386,7 +4749,7 @@ pub fn games_database(search: &str) -> io::Result<String> {
             return Ok(out);
         }
     }
-    Ok(format!("No game database file found. Put PS3GDB.txt next to the exe, in tools\\, or in the working directory.\nSearched:\n  {}",
+    Ok(format!("No game database file found. Put PS3GDB.txt in %APPDATA%\\PS3AIO\\, next to the exe, in tools\\, or in the working directory.\nSearched:\n  {}",
                db_paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n  ")))
 }
 
@@ -5688,6 +6051,210 @@ pub fn sfb_edit(path: &Path, title_id: &str, hybrid: &str, version: &str,
     if let Some(p) = progress { p(100, "done"); }
     Ok(out)
 }
+
+// ── LIC.DAT (disc licence, PS3_GAME/LICDIR/LIC.DAT) ─────────────────────
+//
+// Fixed 0x10000-byte file: 0x24-byte big-endian header at 0, zero padding to
+// 0x800, then `lic_num` 0x100-byte entries, then zero padding to the end.
+// The header's crc32 field covers bytes [0, lic_table_end) with the field
+// itself zeroed (standard IEEE CRC-32) - the trailing padding is not part of
+// the hash. Per psdevwiki "LIC.DAT" and consolemods wiki "PS3:LIC.DAT".
+//
+// Header (big-endian):
+//   0x00  "PS3LICDA"       magic
+//   0x08  version          1
+//   0x0C  flag             0x80000000 retail (PS3_GAME), 0 debug (PS3_GM01+)
+//   0x10  lic_table_end    0x800 + lic_num * 0x100
+//   0x14  lic_table_start  0x800
+//   0x18  lic_size         0x100
+//   0x1C  lic_num          entry count
+//   0x20  crc32            see above
+//
+// Entry (0x100 bytes): [0] id_type (1 Title ID, 2 SKU ID, 3 Content ID),
+// [1..] NUL-terminated ASCII id, zero to 0x100. Max id length after the type
+// byte: 9 title, 41 SKU, 36 content (the three id field sizes 0xA / 0x2A /
+// 0x25 include the terminating NUL).
+
+const LICDAT_SIZE: usize = 0x10000;
+const LICDAT_TABLE_START: usize = 0x800;
+const LICDAT_ENTRY_SIZE: usize = 0x100;
+const LICDAT_MAGIC: &[u8; 8] = b"PS3LICDA";
+const LICDAT_FLAG_RETAIL: u32 = 0x8000_0000;
+
+fn licdat_id_type_name(id_type: u8) -> &'static str {
+    match id_type {
+        1 => "Title ID",
+        2 => "SKU ID",
+        3 => "Content ID",
+        _ => "Other",
+    }
+}
+
+fn licdat_crc32(data: &[u8]) -> u32 {
+    let mut c = flate2::Crc::new();
+    c.update(data);
+    c.sum()
+}
+
+struct LicDat {
+    flag: u32,
+    entries: Vec<(u8, String)>,
+}
+
+fn licdat_parse(d: &[u8]) -> io::Result<LicDat> {
+    let err = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
+    if d.len() < 8 || &d[0..8] != LICDAT_MAGIC {
+        return Err(err("Bad LIC.DAT magic (expected PS3LICDA)"));
+    }
+    if d.len() < LICDAT_TABLE_START {
+        return Err(err("LIC.DAT is smaller than its header area"));
+    }
+    let version = u32::from_be_bytes(d[8..12].try_into().unwrap());
+    if version != 1 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,
+            format!("Unsupported LIC.DAT version {}", version)));
+    }
+    let flag = u32::from_be_bytes(d[0x0C..0x10].try_into().unwrap());
+    let table_end = u32::from_be_bytes(d[0x10..0x14].try_into().unwrap()) as usize;
+    let table_start = u32::from_be_bytes(d[0x14..0x18].try_into().unwrap()) as usize;
+    let lic_size = u32::from_be_bytes(d[0x18..0x1C].try_into().unwrap()) as usize;
+    let lic_num = u32::from_be_bytes(d[0x1C..0x20].try_into().unwrap()) as usize;
+    if lic_size != LICDAT_ENTRY_SIZE {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,
+            format!("Unexpected LIC.DAT entry size 0x{:X}", lic_size)));
+    }
+    if table_start != LICDAT_TABLE_START {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,
+            format!("Unexpected LIC.DAT table offset 0x{:X}", table_start)));
+    }
+    let max_entries = (LICDAT_SIZE - LICDAT_TABLE_START) / LICDAT_ENTRY_SIZE;
+    if lic_num > max_entries {
+        return Err(err("LIC.DAT entry count does not fit the file"));
+    }
+    let need_end = table_start + lic_num * lic_size;
+    if table_end < need_end || table_end > d.len() {
+        return Err(err("LIC.DAT table end is out of range"));
+    }
+    let stored = u32::from_be_bytes(d[0x20..0x24].try_into().unwrap());
+    let mut calc_buf = d[..table_end].to_vec();
+    calc_buf[0x20..0x24].copy_from_slice(&0u32.to_be_bytes());
+    let calc = licdat_crc32(&calc_buf);
+    if calc != stored {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,
+            format!("LIC.DAT CRC mismatch (stored {:08X}, computed {:08X})", stored, calc)));
+    }
+    let mut entries = Vec::new();
+    for i in 0..lic_num {
+        let e = &d[table_start + i * lic_size..table_start + (i + 1) * lic_size];
+        let raw = &e[1..];
+        let n = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        let id = String::from_utf8_lossy(&raw[..n]).trim().to_string();
+        if id.is_empty() {
+            continue;
+        }
+        entries.push((e[0], id));
+    }
+    Ok(LicDat { flag, entries })
+}
+
+/// Read, create or edit a LIC.DAT. Blank fields keep what is there; "-"
+/// removes that entry type; anything else sets or replaces it. A missing file
+/// is created retail (flag 0x80000000) and needs a Title ID to boot.
+pub fn licdat_edit(path: &Path, title: &str, sku: &str, content: &str,
+                   progress: Option<&dyn Fn(u32, &str)>) -> io::Result<String> {
+    if let Some(p) = progress { p(5, "reading LIC.DAT"); }
+    let create = !path.exists();
+    let mut doc = if create {
+        LicDat { flag: LICDAT_FLAG_RETAIL, entries: Vec::new() }
+    } else {
+        licdat_parse(&fs::read(path)?)?
+    };
+
+    let mut changed: Vec<String> = Vec::new();
+    for (id_type, val, max) in [(1u8, title.trim(), 9usize), (2, sku.trim(), 41), (3, content.trim(), 36)] {
+        if val.is_empty() {
+            continue;
+        }
+        let name = licdat_id_type_name(id_type);
+        if val == "-" {
+            let before = doc.entries.len();
+            doc.entries.retain(|(t, _)| *t != id_type);
+            if doc.entries.len() != before {
+                changed.push(format!("{}: removed", name));
+            }
+            continue;
+        }
+        if !val.is_ascii() || !val.bytes().all(|b| (0x20..0x7F).contains(&b)) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                format!("{} must be printable ASCII", name)));
+        }
+        if val.len() > max {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                format!("{} is {} chars; the maximum is {}", name, val.len(), max)));
+        }
+        match doc.entries.iter().position(|(t, _)| *t == id_type) {
+            Some(ix) => {
+                if doc.entries[ix].1 != val {
+                    changed.push(format!("{}: {} -> {}", name, doc.entries[ix].1, val));
+                    doc.entries[ix].1 = val.to_string();
+                }
+            }
+            None => {
+                changed.push(format!("{}: {}", name, val));
+                doc.entries.push((id_type, val.to_string()));
+            }
+        }
+    }
+
+    if doc.entries.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "A LIC.DAT needs at least one entry; a Title ID is required to create one"));
+    }
+    if create && !doc.entries.iter().any(|(t, _)| *t == 1) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "A new LIC.DAT needs a Title ID (id_type 1) to boot"));
+    }
+
+    if let Some(p) = progress { p(60, "writing LIC.DAT"); }
+    let table_end = LICDAT_TABLE_START + doc.entries.len() * LICDAT_ENTRY_SIZE;
+    let mut buf = vec![0u8; LICDAT_SIZE];
+    buf[0..8].copy_from_slice(LICDAT_MAGIC);
+    buf[8..12].copy_from_slice(&1u32.to_be_bytes());
+    buf[0x0C..0x10].copy_from_slice(&doc.flag.to_be_bytes());
+    buf[0x10..0x14].copy_from_slice(&(table_end as u32).to_be_bytes());
+    buf[0x14..0x18].copy_from_slice(&(LICDAT_TABLE_START as u32).to_be_bytes());
+    buf[0x18..0x1C].copy_from_slice(&(LICDAT_ENTRY_SIZE as u32).to_be_bytes());
+    buf[0x1C..0x20].copy_from_slice(&(doc.entries.len() as u32).to_be_bytes());
+    for (i, (id_type, id)) in doc.entries.iter().enumerate() {
+        let at = LICDAT_TABLE_START + i * LICDAT_ENTRY_SIZE;
+        buf[at] = *id_type;
+        buf[at + 1..at + 1 + id.len()].copy_from_slice(id.as_bytes());
+        // NUL terminator stays from the zero fill
+    }
+    let crc = licdat_crc32(&buf[..table_end]);
+    buf[0x20..0x24].copy_from_slice(&crc.to_be_bytes());
+    fs::write(path, &buf)?;
+    if let Some(p) = progress { p(100, "done"); }
+
+    let mut out = format!("{}\nFile: {}\nSize: {} bytes (0x{:X})  entries: {}\nFlag: {} (0x{:08X})\n",
+        if create { "Created" } else { "Updated" }, path.display(), buf.len(), buf.len(),
+        doc.entries.len(),
+        if doc.flag & LICDAT_FLAG_RETAIL != 0 { "Retail (PS3_GAME)" } else { "Debug (PS3_GM01+)" },
+        doc.flag);
+    if changed.is_empty() {
+        out.push_str("No changes requested (all fields blank).\n");
+    } else {
+        for c in &changed {
+            out.push_str(&format!("  {}\n", c));
+        }
+    }
+    out.push_str(&format!("CRC32: {:08X}\n\n", crc));
+    for (i, (id_type, id)) in doc.entries.iter().enumerate() {
+        out.push_str(&format!("  [{i}] {:<10} {}\n", licdat_id_type_name(*id_type), id));
+    }
+    Ok(out)
+}
+
 
 // â”€â”€ EDAT/SDAT klicensee listing â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // klics.txt ships with scetool (aldostools' table): "KLIC TITLE [CONTENTID]".
@@ -10856,5 +11423,201 @@ mod bsd_tool_tests {
         let t = truncate_chars(s, 5);
         assert_eq!(t.chars().count(), 5);
         assert!(t.ends_with('…'));
+    }
+}
+
+#[cfg(test)]
+mod licdat_tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("ps3aio_licdat_{}_{}.dat", std::process::id(), name));
+        let _ = fs::remove_file(&p);
+        p
+    }
+
+    #[test]
+    fn creating_a_lic_dat_matches_the_psdevwiki_example() {
+        // The wiki's Dead or Alive 5 header: PS3LICDA, v1, retail flag, one
+        // 0x100 entry at 0x800, table end 0x900, crc 8CD3A9D8 for BLES01623.
+        let p = tmp("example");
+        let out = licdat_edit(&p, "BLES01623", "", "", None).expect("create");
+        assert!(out.contains("Created"), "{}", out);
+        let d = fs::read(&p).unwrap();
+        assert_eq!(d.len(), 0x10000);
+        assert_eq!(&d[0..8], b"PS3LICDA");
+        assert_eq!(u32::from_be_bytes(d[8..12].try_into().unwrap()), 1);
+        assert_eq!(u32::from_be_bytes(d[0x0C..0x10].try_into().unwrap()), 0x8000_0000);
+        assert_eq!(u32::from_be_bytes(d[0x10..0x14].try_into().unwrap()), 0x900);
+        assert_eq!(u32::from_be_bytes(d[0x14..0x18].try_into().unwrap()), 0x800);
+        assert_eq!(u32::from_be_bytes(d[0x18..0x1C].try_into().unwrap()), 0x100);
+        assert_eq!(u32::from_be_bytes(d[0x1C..0x20].try_into().unwrap()), 1);
+        assert_eq!(u32::from_be_bytes(d[0x20..0x24].try_into().unwrap()), 0x8CD3_A9D8);
+        assert_eq!(d[0x800], 1);
+        assert_eq!(&d[0x801..0x80A], b"BLES01623");
+        assert_eq!(d[0x80A], 0);
+        assert!(d[0x900..].iter().all(|&b| b == 0), "padding must be zero");
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn editing_adds_and_removes_entries_and_recomputes_the_crc() {
+        let p = tmp("edit");
+        licdat_edit(&p, "BLES01623", "", "", None).expect("create");
+        let sku = "UP0002-BLES01623_00-0000111122223333-E001";
+        let cid = "UP0002-BLES01623_00-0000111122223333";
+        let out = licdat_edit(&p, "", sku, cid, None).expect("add sku+cid");
+        assert!(out.contains("SKU ID"), "{}", out);
+        let d = fs::read(&p).unwrap();
+        assert_eq!(u32::from_be_bytes(d[0x1C..0x20].try_into().unwrap()), 3);
+        assert_eq!(u32::from_be_bytes(d[0x10..0x14].try_into().unwrap()), 0xB00);
+        let doc = licdat_parse(&d).expect("parses back");
+        assert_eq!(doc.entries.len(), 3);
+        assert_eq!(doc.entries[0], (1, "BLES01623".to_string()));
+        assert_eq!(doc.entries[1], (2, sku.to_string()));
+        assert_eq!(doc.entries[2], (3, cid.to_string()));
+
+        // "-" removes that type; the rest survive and the crc follows.
+        let _ = licdat_edit(&p, "", "-", "", None).expect("remove sku");
+        let d = fs::read(&p).unwrap();
+        let doc = licdat_parse(&d).expect("parses after removal");
+        assert_eq!(doc.entries.len(), 2);
+        assert!(doc.entries.iter().all(|(t, _)| *t != 2));
+        assert_eq!(u32::from_be_bytes(d[0x10..0x14].try_into().unwrap()), 0xA00);
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_new_lic_dat_needs_a_title_id() {
+        let p = tmp("notitle");
+        let e = licdat_edit(&p, "", "UP0002-BLES01623_00-0000111122223333-E001", "", None)
+            .expect_err("sku without title must fail");
+        assert!(e.to_string().contains("Title ID"), "{}", e);
+        assert!(!p.exists(), "nothing written on a refused create");
+    }
+
+    #[test]
+    fn bad_ids_and_corrupt_files_are_refused() {
+        let p = tmp("bad");
+        // Too long: a title id is at most 9 chars.
+        let e = licdat_edit(&p, "BLES016231", "", "", None).expect_err("10-char title");
+        assert!(e.to_string().contains("maximum"), "{}", e);
+
+        licdat_edit(&p, "BLES01623", "", "", None).expect("create");
+        let mut d = fs::read(&p).unwrap();
+        d[0x20] ^= 0xFF; // break the crc
+        fs::write(&p, &d).unwrap();
+        let e = licdat_edit(&p, "", "", "", None).expect_err("bad crc must refuse");
+        assert!(e.to_string().contains("CRC"), "{}", e);
+
+        fs::write(&p, b"not a lic dat").unwrap();
+        let e = licdat_edit(&p, "", "", "", None).expect_err("bad magic must refuse");
+        assert!(e.to_string().contains("magic"), "{}", e);
+        let _ = fs::remove_file(&p);
+    }
+}
+
+#[cfg(test)]
+mod pkg_ctr_tests {
+    use super::*;
+
+    fn pseudo(n: usize, seed: u32) -> Vec<u8> {
+        let mut x = seed;
+        (0..n).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 24) as u8
+        }).collect()
+    }
+
+    #[test]
+    fn parallel_sha1_ctr_matches_the_serial_stream() {
+        // > 2*256 KiB so it takes the threaded split, with a partial tail and
+        // a counter that wraps its 32-bit tail mid-buffer.
+        let data = pseudo(700 * 1024 + 7, 0x1234_5678);
+        let mut base = vec![0u8; 64];
+        base[0..16].copy_from_slice(b"0123456789abcdef");
+        base[60..64].copy_from_slice(&0xFFFF_FFF0u32.to_be_bytes());
+        let mut c_ser = base.clone();
+        let mut want = vec![0u8; data.len()];
+        sha1_ctr_xor(&mut c_ser, &data, &mut want);
+        let mut c_par = base.clone();
+        let got = pkg_decrypt_sha1(&mut c_par, &data);
+        assert_eq!(got, want);
+        assert_eq!(c_par, c_ser, "counter must land where the serial stream leaves it");
+    }
+
+    #[test]
+    fn parallel_aes_ctr_matches_the_serial_stream() {
+        let data = pseudo(700 * 1024 + 5, 0x9E37_79B9);
+        let hdr = PkgHeader {
+            revision: 1,
+            pkg_type: 1,
+            item_count: 0,
+            total_size: 0,
+            data_offset: 0,
+            data_size: 0,
+            content_id: String::new(),
+            psp_iv: [0u8; 16],
+            key_seed: *b"abcdefghijklmnop",
+        };
+        let cipher = Aes128::new(pkg_select_key(&hdr).into());
+        let mut c_ser = hdr.key_seed.to_vec();
+        let mut want = vec![0u8; data.len()];
+        aes_ctr_xor(&cipher, &mut c_ser, &data, &mut want);
+        let mut c_par = hdr.key_seed.to_vec();
+        let got = pkg_decrypt_aes(&hdr, &mut c_par, &data);
+        assert_eq!(got, want);
+        assert_eq!(c_par, c_ser);
+    }
+}
+
+#[cfg(test)]
+mod pkg_pack_tests {
+    use super::*;
+
+    fn sfo_entry(k: &str, v: &str) -> SfoEntry {
+        SfoEntry {
+            key: k.to_string(),
+            fmt: 0x0204,
+            value: SfoValue::Utf8(v.to_string()),
+            max_len: 0,
+            orig_len: 0,
+            raw: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pack_round_trips_including_the_npdrm_eboot_path() {
+        // Exercises the parallel stream writer with the one special file:
+        // USRDIR/EBOOT.BIN goes through pkg_eboot_inject and the aligned pad,
+        // and the pack must extract back to the same bytes.
+        let cid = "UP0001-BLES80616_00-0000000000000000";
+        let root = std::env::temp_dir().join(format!("ps3aio_pkgpack_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("USRDIR")).unwrap();
+        sfo_write(&root.join("PARAM.SFO"),
+                  &[sfo_entry("CONTENT_ID", cid), sfo_entry("TITLE_ID", "BLES80616")]).unwrap();
+        let eboot = vec![0x11u8; 0x200];
+        fs::write(root.join("USRDIR/EBOOT.BIN"), &eboot).unwrap();
+        let blob: Vec<u8> = (0..300_000u32).map(|i| (i * 37 + 11) as u8).collect();
+        fs::write(root.join("USRDIR/data.bin"), &blob).unwrap();
+
+        let out = root.join("out.pkg");
+        let r = pkg_build(&root, Some(&out), None).expect("pack");
+        assert!(r.contains("PKG built"), "{}", r);
+
+        let ex = root.join("ex");
+        let (got_cid, files) = pkg_extract(&out, Some(&ex), None).expect("extract");
+        assert_eq!(got_cid, cid);
+        assert!(files.contains(&"USRDIR/data.bin".to_string()), "{:?}", files);
+        let back = ex.join(cid);
+        assert_eq!(fs::read(back.join("USRDIR/data.bin")).unwrap(), blob);
+        let e_back = fs::read(back.join("USRDIR/EBOOT.BIN")).unwrap();
+        assert_eq!(&e_back[..eboot.len()], &eboot[..], "eboot payload");
+        assert!(e_back[eboot.len()..].iter().all(|&b| b == 0), "pad is zero");
+        let _ = fs::remove_dir_all(&root);
     }
 }
