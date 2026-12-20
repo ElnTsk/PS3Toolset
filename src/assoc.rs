@@ -333,15 +333,17 @@ fn target_for(exe: &Path) -> Target {
 
 /// DefaultIcon value for one extension. `.pkg` uses icon resource 2 in the exe
 /// (package-box logo), `.self` resource 3 (database logo), `.bin` resource 4
-/// (EBOOT.BIN logo) and `.sfb` resource 5 (Disc SFB logo) via the negative-index
-/// form `<exe>,-N`; every other extension keeps the exe's main icon. Resource
-/// IDs are assigned in build.rs (`2 ICON pkg.ico` .. `5 ICON sfb.ico`).
+/// (EBOOT.BIN logo), `.sfb` resource 5 (Disc SFB logo) and `.elf` resource 6
+/// (EBOOT.ELF logo) via the negative-index form `<exe>,-N`; every other
+/// extension keeps the exe's main icon. Resource IDs are assigned in build.rs
+/// (`2 ICON pkg.ico` .. `6 ICON elf.ico`).
 fn icon_for(exe_text: &str, ext: &str) -> String {
     match ext {
         "pkg" => format!("{},-2", exe_text),
         "self" => format!("{},-3", exe_text),
         "bin" => format!("{},-4", exe_text),
         "sfb" => format!("{},-5", exe_text),
+        "elf" => format!("{},-6", exe_text),
         _ => exe_text.to_string(),
     }
 }

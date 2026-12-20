@@ -26,6 +26,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/self.ico");
     println!("cargo:rerun-if-changed=assets/eboot.ico");
     println!("cargo:rerun-if-changed=assets/sfb.ico");
+    println!("cargo:rerun-if-changed=assets/elf.ico");
 
     // Nothing to embed off Windows, and windres does not exist there anyway.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -49,10 +50,10 @@ fn main() {
     // points the .pkg ProgID's DefaultIcon at `<exe>,-2`, and a negative index
     // selects the resource by ID rather than position.
     // 2 = .pkg package-box, 3 = .self database, 4 = .bin EBOOT.BIN, 5 = .sfb
-    // Disc SFB (PS3_DISC.SFB); assoc.rs points those ProgIDs' DefaultIcon at
-    // `<exe>,-2` .. `<exe>,-5`.
+    // Disc SFB (PS3_DISC.SFB), 6 = .elf EBOOT.ELF; assoc.rs points those ProgIDs'
+    // DefaultIcon at `<exe>,-2` .. `<exe>,-6`.
     let mut rc_body = format!("1 ICON \"{}\"\n", ico_path);
-    for (id, name, ext) in [(2, "pkg.ico", ".pkg"), (3, "self.ico", ".self"), (4, "eboot.ico", ".bin"), (5, "sfb.ico", ".sfb")] {
+    for (id, name, ext) in [(2, "pkg.ico", ".pkg"), (3, "self.ico", ".self"), (4, "eboot.ico", ".bin"), (5, "sfb.ico", ".sfb"), (6, "elf.ico", ".elf")] {
         let extra = manifest.join("assets").join(name);
         if extra.exists() {
             let path = extra.display().to_string().replace('\\', "/");
