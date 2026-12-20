@@ -3086,7 +3086,7 @@ const CHANGELOG: &[Release] = &[
                 "File types",
                 &[
                     "Install extensions sets every PS3 file type to open with this toolset - PKG, SELF, EBOOT.BIN, SPRX, ELF, SFO, SFB, PUP, ISO, PSARC, EDAT, SDAT, RAP, RIF, PFD, save patch scripts and its own job files.",
-                    "Scan folder checks all eighteen against where the exe sits now and repoints the ones still naming an old path. If nothing is stale it writes nothing, so it is safe to click whenever you like.",
+                    "Scan folder checks all seventeen against where the exe sits now and repoints the ones still naming an old path. If nothing is stale it writes nothing, so it is safe to click whenever you like.",
                     "Moved or copied the exe? The same button reads Fix paths and puts every association back on this copy.",
                     "Remove puts your previous handlers back - whatever opened those files before the toolset took them - and deletes every key it wrote.",
                     "Per-user only. No admin prompt, no machine-wide keys, nothing else on the machine is touched.",
