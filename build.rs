@@ -27,6 +27,13 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/eboot.ico");
     println!("cargo:rerun-if-changed=assets/sfb.ico");
     println!("cargo:rerun-if-changed=assets/elf.ico");
+    println!("cargo:rerun-if-changed=assets/sfo.ico");
+    for name in [
+        "ps3aio.ico", "ps3savepatch.ico", "psarc.ico", "pup.ico", "rap.ico", "rif.ico",
+        "sdat.ico", "edat.ico", "pfd.ico", "iso.ico", "hex-64.z",
+    ] {
+        println!("cargo:rerun-if-changed=assets/{}", name);
+    }
 
     // Nothing to embed off Windows, and windres does not exist there anyway.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -46,14 +53,33 @@ fn main() {
     // its own working directory, which happens to be the manifest dir today.
     // Forward slashes because windres treats a lone backslash as an escape.
     let ico_path = ico.display().to_string().replace('\\', "/");
-    // 1 = the toolset's own icon (Explorer, taskbar). 2 = the .pkg logo: assoc.rs
-    // points the .pkg ProgID's DefaultIcon at `<exe>,-2`, and a negative index
-    // selects the resource by ID rather than position.
-    // 2 = .pkg package-box, 3 = .self database, 4 = .bin EBOOT.BIN, 5 = .sfb
-    // Disc SFB (PS3_DISC.SFB), 6 = .elf EBOOT.ELF; assoc.rs points those ProgIDs'
-    // DefaultIcon at `<exe>,-2` .. `<exe>,-6`.
+    // 1 = the toolset's own icon (unchanged app logo; Explorer, taskbar).
+    // 2..18 = file-type badges; assoc.rs points each ProgID's DefaultIcon at
+    // `<exe>,-N` (a negative index selects the resource by ID, not position).
+    // 2 .pkg, 3 .self, 4 .bin, 5 .sfb, 6 .elf, 7 .sfo, 8 .ps3aio,
+    // 9 .ps3savepatch, 10 .psarc, 11 .pup, 12 .rap, 13 .rif, 14 .sdat,
+    // 15 .edat, 16 .pfd, 17 .iso, 18 .sprx.
     let mut rc_body = format!("1 ICON \"{}\"\n", ico_path);
-    for (id, name, ext) in [(2, "pkg.ico", ".pkg"), (3, "self.ico", ".self"), (4, "eboot.ico", ".bin"), (5, "sfb.ico", ".sfb"), (6, "elf.ico", ".elf")] {
+    let badges: [(u32, &str, &str); 17] = [
+        (2, "pkg.ico", ".pkg"),
+        (3, "self.ico", ".self"),
+        (4, "eboot.ico", ".bin"),
+        (5, "sfb.ico", ".sfb"),
+        (6, "elf.ico", ".elf"),
+        (7, "sfo.ico", ".sfo"),
+        (8, "ps3aio.ico", ".ps3aio"),
+        (9, "ps3savepatch.ico", ".ps3savepatch"),
+        (10, "psarc.ico", ".psarc"),
+        (11, "pup.ico", ".pup"),
+        (12, "rap.ico", ".rap"),
+        (13, "rif.ico", ".rif"),
+        (14, "sdat.ico", ".sdat"),
+        (15, "edat.ico", ".edat"),
+        (16, "pfd.ico", ".pfd"),
+        (17, "iso.ico", ".iso"),
+        (18, "sprx.ico", ".sprx"),
+    ];
+    for (id, name, ext) in badges {
         let extra = manifest.join("assets").join(name);
         if extra.exists() {
             let path = extra.display().to_string().replace('\\', "/");
