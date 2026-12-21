@@ -72,6 +72,49 @@ pub fn flash_dump_check(path: &Path, action: &str) -> Result<String, String> {
         ("unknown size", false)
     };
 
+    let md5 = {
+        use md5::Digest;
+        let mut h = md5::Md5::new();
+        h.update(&data);
+        hex_of(&h.finalize())
+    };
+    let sha256 = {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update(&data);
+        hex_of(&h.finalize())
+    };
+
+    // Not a flash-size file at all: say plainly what it actually is and stop.
+    // Running the block/marker analysis on a 48-byte key file only produced
+    // confusing "0 of 0 blocks" lines and offered a useless byte-swap copy.
+    if !size_ok {
+        let mut out = String::new();
+        out.push_str("Flash dump check\n");
+        out.push_str("================\n");
+        out.push_str(&format!("File         : {}\n", path.display()));
+        out.push_str(&format!("Size         : {} bytes\n", n));
+        out.push_str(&format!("MD5          : {}\n", md5));
+        out.push_str(&format!("SHA-256      : {}\n", sha256));
+        out.push('\n');
+        out.push_str("Verdict: NOT a flash dump.\n");
+        out.push_str("  A PS3 flash dump is 16 MiB (NOR) or 128/256 MiB (NAND).\n");
+        if matches!(n, 32 | 48 | 96) {
+            out.push_str(&format!(
+                "  {} bytes looks like an eid_root_key (console root key file), not a flash dump.\n",
+                n
+            ));
+            out.push_str("  That key belongs in the Console identity prompt / PS3 Liberator - not here.\n");
+        } else if n <= 4096 {
+            out.push_str(&format!(
+                "  {} bytes is far too small for flash - probably a key, licence (.rap/.rif) or config file.\n",
+                n
+            ));
+        }
+        out.push_str("  Dumps come from the console with a flash dumper (PS3Xploit Flash Dumper: NOR = 16 MiB, NAND = 256 MiB).\n");
+        return Ok(out);
+    }
+
     let ff = data.iter().filter(|b| **b == 0xFF).count();
     let zero = data.iter().filter(|b| **b == 0x00).count();
     let mut erased_blocks = 0usize;
@@ -96,30 +139,13 @@ pub fn flash_dump_check(path: &Path, action: &str) -> Result<String, String> {
     let versions = version_strings(&data, 8);
     let versions_swapped = if versions.is_empty() { version_strings(&swapped(&data), 8) } else { Vec::new() };
 
-    let md5 = {
-        use md5::Digest;
-        let mut h = md5::Md5::new();
-        h.update(&data);
-        hex_of(&h.finalize())
-    };
-    let sha256 = {
-        use sha2::Digest;
-        let mut h = sha2::Sha256::new();
-        h.update(&data);
-        hex_of(&h.finalize())
-    };
-
     let mut out = String::new();
     out.push_str("Flash dump check\n");
     out.push_str("================\n");
     out.push_str(&format!("File         : {}\n", path.display()));
     out.push_str(&format!("Size         : {} bytes ({:.2} MiB)\n", n, n as f64 / 1048576.0));
     out.push_str(&format!("Detected     : {}\n", kind));
-    out.push_str(&format!("Size check   : {}\n", if size_ok {
-        "OK - matches a known PS3 flash size"
-    } else {
-        "FAIL - expected 16 MiB (NOR) or 128/256 MiB (NAND)"
-    }));
+    out.push_str("Size check   : OK - matches a known PS3 flash size\n");
     out.push_str(&format!("MD5          : {}\n", md5));
     out.push_str(&format!("SHA-256      : {}\n", sha256));
     out.push('\n');
@@ -487,6 +513,19 @@ mod tests {
     #[test]
     fn trp_rejects_bad_magic() {
         assert!(trp_parse(b"not a trp file at all").is_err());
+    }
+
+    #[test]
+    fn flash_check_rejects_eid_root_key() {
+        let p = std::env::temp_dir().join("ps3aio_test_key.bin");
+        std::fs::write(&p, vec![0xABu8; 48]).unwrap();
+        let out = flash_dump_check(&p, "Check only").unwrap();
+        assert!(out.contains("NOT a flash dump"), "{}", out);
+        assert!(out.contains("eid_root_key"), "{}", out);
+        // Byte-swap action on a key file must not write a copy: early return.
+        let out2 = flash_dump_check(&p, "Fix byte-swap and save copy").unwrap();
+        assert!(!out2.contains("Wrote byte-swapped"), "{}", out2);
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]
