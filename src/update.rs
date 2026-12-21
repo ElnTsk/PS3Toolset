@@ -1100,6 +1100,16 @@ pub fn download(
     }
 }
 
+/// Download any URL to memory with progress (firmware downloader).
+#[cfg(windows)]
+pub fn http_get_progress(
+    url: &str,
+    max: usize,
+    on: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<Vec<u8>, String> {
+    http::get_bytes_progress(url, None, max, on)
+}
+
 #[cfg(not(windows))]
 fn fetch(_url: &str, _token: Option<&str>) -> Result<String, String> {
     Err("update check is Windows-only".to_string())

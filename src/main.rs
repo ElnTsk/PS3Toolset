@@ -17,6 +17,7 @@ mod update;
 mod updater;
 mod assoc;
 mod lang;
+mod extras;
 
 use eframe::egui;
 use std::path::PathBuf;
@@ -869,8 +870,24 @@ fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn F
         "sfo_print" | "sfo_edit" | "sfb_parse" | "sfb_edit" | "lic_dat_edit" | "pkg_info" | "pkg_view" | "pkg_extract" | "rap_to_klic" | "pkg_contentid" | "file_split" | "file_join" | "compare_elf" | "pup_extract" | "iso_extract" | "iso_inspect" | "psarc_extract" | "psarc_list" | "psarc_pack" | "archive_extract" | "dirsplit" | "pkg_build" | "hex_view" | "hard_link" | "hdd_browse" | "fat32_format" | "pup_view" | "registry_read" | "rif_to_rap" | "rap_to_klic_file" | "iso_build" | "pkg_finalize" => native_pkg_tools(func, args, progress),
         "ftp_client_op" | "ftp_sync" | "net_serve" | "ps3netsrv_serve" | "mmras_client_op" | "mmras_serve" | "web_temp" | "web_debug" | "netsrv_merge" | "cheat_read" | "cover_upload" | "mmtm_install" | "dex_mount" | "bdemu_read" | "games_database" | "game_updates" | "game_integrity" => native_net_tools(func, args, progress),
         "bruteforce_save" | "bsd_patch" | "bsd_apply" | "bsd_global" | "bsd_games" | "bsd_unlock" | "retroxmb_create" | "psp2ps3_convert" | "pbp_unpack" | "create_ps3_extra" | "xmb_xml_gen" | "pbp_pack" => native_save_media_tools(func, args, progress),
+        "flash_dump_check" | "trophy_edit" | "firmware_download" => native_extras(func, args, progress),
         _ if func.starts_with("exe:") => native_launch_exe(func, args, progress),
         _ if func.starts_with("gui:") => native_launch_gui(func, progress),
+        _ => Err(format!("Unknown function: {}", func)),
+    }
+}
+
+fn native_extras(func: &str, args: &[String], progress: &dyn Fn(u32, &str)) -> Result<String, String> {
+    let g = |i: usize| args.get(i).map(|s| s.trim()).unwrap_or("");
+    match func {
+        "flash_dump_check" => {
+            if g(0).is_empty() {
+                return Err("Missing flash dump file".to_string());
+            }
+            extras::flash_dump_check(std::path::Path::new(g(0)), g(1))
+        }
+        "trophy_edit" => extras::trophy_edit(g(1), g(0), g(2), progress),
+        "firmware_download" => extras::firmware_download(g(0), g(1), progress),
         _ => Err(format!("Unknown function: {}", func)),
     }
 }
@@ -2867,6 +2884,30 @@ fn all_tools() -> Vec<ToolDef> {
                 FieldDef { label: "Resign to:", kind: FieldKind::Combo(&["none", "3.55", "4.21"]) },
                 FieldDef { label: "Extra action:", kind: FieldKind::Combo(&["", "update_db", "klic_import", "install_disc", "rif2rap", "ps2_rap", "liberate_ps1", "liberate_ps2", "liberate_mini", "liberate_dlc", "liberate_theme", "liberate_avatar"]) },
                 FieldDef { label: "Content ID (optional):", kind: FieldKind::Entry },
+            ]},
+        // ── Flash Dump Checker ──
+        ToolDef { name: "Flash Dump Checker", desc: "Check a PS3 NOR/NAND dump: size, erased blocks, version strings, byte order", category: "Flash Dump Checker", color: green,
+            native_func: "flash_dump_check",
+            fields: vec![
+                FieldDef { label: "Flash dump file", kind: FieldKind::File(&[("PS3 flash dumps", "*.bin *.dump *.img")]) },
+                FieldDef { label: "Action", kind: FieldKind::Combo(&["Check only", "Fix byte-swap and save copy"]) },
+            ]},
+
+        // ── Trophy Editor ──
+        ToolDef { name: "Trophy Editor", desc: "Inspect, extract and repack PS3 TROPHY.TRP containers", category: "Trophy Editor", color: indigo,
+            native_func: "trophy_edit",
+            fields: vec![
+                FieldDef { label: "Trophy TRP file", kind: FieldKind::File(&[("Trophy TRP", "*.trp *.TRP")]) },
+                FieldDef { label: "Action", kind: FieldKind::Combo(&["Inspect", "Extract to folder", "Repack folder to TRP"]) },
+                FieldDef { label: "Folder (extract out / repack in / output trp path)", kind: FieldKind::Dir },
+            ]},
+
+        // ── Firmware Downloader ──
+        ToolDef { name: "Firmware Downloader", desc: "Download official HFW hybrid firmware PUPs (latest and previous 4.9x) straight to disk", category: "Firmware Downloader", color: teal,
+            native_func: "firmware_download",
+            fields: vec![
+                FieldDef { label: "Firmware", kind: FieldKind::Combo(&["HFW 4.93.1 (latest)", "HFW 4.92.1 (previous)"]) },
+                FieldDef { label: "Save PUP as (blank = choose on run)", kind: FieldKind::Save(&[("PS3 firmware PUP", "*.PUP")]) },
             ]},
     ]
 }
