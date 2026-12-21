@@ -312,17 +312,66 @@ pub fn trophy_edit(action: &str, file: &str, folder: &str, progress: &dyn Fn(u32
 
 // ── Firmware downloader ─────────────────────────────────────────────────
 
-pub const FIRMWARE_VERSIONS: &[(&str, &str)] = &[
-    ("HFW 4.93.1 (latest)", "http://ps3xploit.me/firmware/hfw/HFW_4.93.1_PS3UPDAT.PUP"),
-    ("HFW 4.92.1 (previous)", "http://ps3xploit.me/firmware/hfw/HFW_4.92.1_PS3UPDAT.PUP"),
+pub struct Firmware {
+    pub label: &'static str,
+    pub url: &'static str,
+    /// Expected MD5 (hex, any case); empty = not pinned.
+    pub md5: &'static str,
+}
+
+// Only the links live in the exe - nothing is embedded. HFW links are the
+// official PS3Xploit HFW builds for HEN consoles; the Evilnat 4.93 Cobra 8.5
+// PEX builds are CFW for CFW-capable consoles, mirrored on the MidnightChannel
+// archive (the Discord CDN links the user sent are signed and expire in ~24h;
+// the archive copies carry the same MD5s).
+pub const FIRMWARE_VERSIONS: &[Firmware] = &[
+    Firmware {
+        label: "HFW 4.93.1 (latest)",
+        url: "http://ps3xploit.me/firmware/hfw/HFW_4.93.1_PS3UPDAT.PUP",
+        md5: "d5b1f953972d0fbbba5981181d5dd086",
+    },
+    Firmware {
+        label: "HFW 4.92.1 (previous)",
+        url: "http://ps3xploit.me/firmware/hfw/HFW_4.92.1_PS3UPDAT.PUP",
+        md5: "",
+    },
+    Firmware {
+        label: "Evilnat 4.93 CFW PEX",
+        url: "https://archive.midnightchannel.net/SonyPS/Firmware/download/6be91f62e3ca6a65a273199103c43ef5/EVILNAT_CRC%5BC7DB7403%5D_FW%5Bv4.93_Evilnat_%5BPEX%5D%5D_PS3UPDAT.PUP",
+        md5: "6be91f62e3ca6a65a273199103c43ef5",
+    },
+    Firmware {
+        label: "Evilnat 4.93 CFW PEX NoBD",
+        url: "https://archive.midnightchannel.net/SonyPS/Firmware/download/76baeb2e3418a097591234346fc7252f/EVILNAT_CRC%5B2DFEB2D6%5D_FW%5Bv4.93_Evilnat_%5BPEX%5D_%5BnoBD%5D%5D_PS3UPDAT.PUP",
+        md5: "76baeb2e3418a097591234346fc7252f",
+    },
+    Firmware {
+        label: "Evilnat 4.93 CFW PEX NoBD+NoBT",
+        url: "https://archive.midnightchannel.net/SonyPS/Firmware/download/812f90e98fff4b1c22bd242719d4f010/EVILNAT_CRC%5B8D8F318D%5D_FW%5Bv4.93_Evilnat_%5BPEX%5D_%5BnoBD%2BnoBT%5D%5D_PS3UPDAT.PUP",
+        md5: "812f90e98fff4b1c22bd242719d4f010",
+    },
+    Firmware {
+        label: "Evilnat 4.93 CFW PEX NoBT",
+        url: "https://archive.midnightchannel.net/SonyPS/Firmware/download/9aa06db32ff26abbed5ff4e9bef76381/EVILNAT_CRC%5BBD2DCC64%5D_FW%5Bv4.93_Evilnat_%5BPEX%5D_%5BnoBT%5D%5D_PS3UPDAT.PUP",
+        md5: "9aa06db32ff26abbed5ff4e9bef76381",
+    },
 ];
 
-pub fn firmware_url(label: &str) -> Result<(&'static str, &'static str), String> {
+pub fn firmware_url(label: &str) -> Result<&'static Firmware, String> {
     let l = label.trim();
-    for (name, url) in FIRMWARE_VERSIONS {
-        if *name == l || l.contains(name.split(' ').nth(1).unwrap_or("")) {
-            return Ok((name, url));
+    if let Some(f) = FIRMWARE_VERSIONS.iter().find(|f| f.label == l) {
+        return Ok(f);
+    }
+    // Longest label wins for partial matches so "PEX NoBD+NoBT" never
+    // collapses onto "PEX".
+    let mut best: Option<&'static Firmware> = None;
+    for f in FIRMWARE_VERSIONS {
+        if l.contains(f.label) && best.map_or(true, |b| f.label.len() > b.label.len()) {
+            best = Some(f);
         }
+    }
+    if let Some(f) = best {
+        return Ok(f);
     }
     Err(format!("unknown firmware '{}' - pick one from the list", label))
 }
@@ -331,8 +380,10 @@ pub fn firmware_url(label: &str) -> Result<(&'static str, &'static str), String>
 /// user picked (Save field); when blank, the Windows save dialog opens with
 /// the PUP's own file name. Nothing is embedded - the exe only holds the URLs.
 pub fn firmware_download(label: &str, save_path: &str, progress: &dyn Fn(u32, &str)) -> Result<String, String> {
-    let (name, url) = firmware_url(label)?;
-    let file_name = url.rsplit('/').next().unwrap_or("PS3UPDAT.PUP");
+    let fw = firmware_url(label)?;
+    let name = fw.label;
+    let url = fw.url;
+    let file_name = "PS3UPDAT.PUP";
     let dest: PathBuf = if save_path.trim().is_empty() {
         let picked = rfd::FileDialog::new()
             .set_title(&format!("Save {} - {}", name, file_name))
@@ -382,21 +433,32 @@ pub fn firmware_download(label: &str, save_path: &str, progress: &dyn Fn(u32, &s
             bytes.len()
         ));
     }
-    std::fs::write(&dest, &bytes).map_err(|e| format!("cannot write {}: {}", dest.display(), e))?;
     let md5 = {
         use md5::Digest;
         let mut h = md5::Md5::new();
         h.update(&bytes);
         hex_of(&h.finalize())
     };
+    let md5_verdict = if fw.md5.is_empty() {
+        "not pinned (no reference MD5 on file)".to_string()
+    } else if md5.eq_ignore_ascii_case(fw.md5) {
+        format!("MATCH (expected {})", fw.md5)
+    } else {
+        return Err(format!(
+            "MD5 mismatch: downloaded {} but expected {} - file NOT saved (bad mirror or corrupted download)",
+            md5, fw.md5
+        ));
+    };
+    std::fs::write(&dest, &bytes).map_err(|e| format!("cannot write {}: {}", dest.display(), e))?;
     Ok(format!(
-        "Downloaded {}\n  url      : {}\n  saved to : {}\n  size     : {} bytes ({:.1} MB)\n  MD5      : {}\n  header   : SCEUF (PS3 PUP) OK\n\nCopy the file to a FAT32 USB stick as PS3\\UPDATE\\PS3UPDAT.PUP to install.",
+        "Downloaded {}\n  url      : {}\n  saved to : {}\n  size     : {} bytes ({:.1} MB)\n  MD5      : {} - {}\n  header   : SCEUF (PS3 PUP) OK\n\nCopy the file to a FAT32 USB stick as PS3\\UPDATE\\PS3UPDAT.PUP to install.",
         name,
         url,
         dest.display(),
         bytes.len(),
         bytes.len() as f64 / 1048576.0,
-        md5
+        md5,
+        md5_verdict
     ))
 }
 
@@ -441,7 +503,14 @@ mod tests {
     fn firmware_list_has_latest_and_previous() {
         assert!(firmware_url("HFW 4.93.1 (latest)").is_ok());
         assert!(firmware_url("HFW 4.92.1 (previous)").is_ok());
+        assert!(firmware_url("Evilnat 4.93 CFW PEX").is_ok());
+        assert!(firmware_url("Evilnat 4.93 CFW PEX NoBD").is_ok());
+        assert!(firmware_url("Evilnat 4.93 CFW PEX NoBD+NoBT").is_ok());
+        assert!(firmware_url("Evilnat 4.93 CFW PEX NoBT").is_ok());
+        assert_eq!(firmware_url("Evilnat 4.93 CFW PEX NoBD").unwrap().md5, "76baeb2e3418a097591234346fc7252f");
+        assert_eq!(firmware_url("Evilnat 4.93 CFW PEX NoBT").unwrap().md5, "9aa06db32ff26abbed5ff4e9bef76381");
+        assert_eq!(firmware_url("Evilnat 4.93 CFW PEX").unwrap().md5, "6be91f62e3ca6a65a273199103c43ef5");
         assert!(firmware_url("nonsense").is_err());
-        assert_eq!(FIRMWARE_VERSIONS.len(), 2);
+        assert_eq!(FIRMWARE_VERSIONS.len(), 6);
     }
 }

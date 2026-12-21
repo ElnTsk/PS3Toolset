@@ -2903,10 +2903,10 @@ fn all_tools() -> Vec<ToolDef> {
             ]},
 
         // ── Firmware Downloader ──
-        ToolDef { name: "Firmware Downloader", desc: "Download official HFW hybrid firmware PUPs (latest and previous 4.9x) straight to disk", category: "Firmware Downloader", color: teal,
+        ToolDef { name: "Firmware Downloader", desc: "Download HFW hybrid firmware (HEN) and Evilnat 4.93 CFW PEX builds straight to disk, MD5 checked", category: "Firmware Downloader", color: teal,
             native_func: "firmware_download",
             fields: vec![
-                FieldDef { label: "Firmware", kind: FieldKind::Combo(&["HFW 4.93.1 (latest)", "HFW 4.92.1 (previous)"]) },
+                FieldDef { label: "Firmware", kind: FieldKind::Combo(&["HFW 4.93.1 (latest)", "HFW 4.92.1 (previous)", "Evilnat 4.93 CFW PEX", "Evilnat 4.93 CFW PEX NoBD", "Evilnat 4.93 CFW PEX NoBD+NoBT", "Evilnat 4.93 CFW PEX NoBT"]) },
                 FieldDef { label: "Save PUP as (blank = choose on run)", kind: FieldKind::Save(&[("PS3 firmware PUP", "*.PUP")]) },
             ]},
     ]
