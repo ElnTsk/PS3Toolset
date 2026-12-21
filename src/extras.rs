@@ -357,11 +357,6 @@ pub const FIRMWARE_VERSIONS: &[Firmware] = &[
         md5: "d5b1f953972d0fbbba5981181d5dd086",
     },
     Firmware {
-        label: "HFW 4.92.1 (previous)",
-        url: "http://ps3xploit.me/firmware/hfw/HFW_4.92.1_PS3UPDAT.PUP",
-        md5: "",
-    },
-    Firmware {
         label: "Evilnat 4.93 CFW PEX",
         url: "https://archive.midnightchannel.net/SonyPS/Firmware/download/6be91f62e3ca6a65a273199103c43ef5/EVILNAT_CRC%5BC7DB7403%5D_FW%5Bv4.93_Evilnat_%5BPEX%5D%5D_PS3UPDAT.PUP",
         md5: "6be91f62e3ca6a65a273199103c43ef5",
@@ -400,6 +395,11 @@ pub fn firmware_url(label: &str) -> Result<&'static Firmware, String> {
         return Ok(f);
     }
     Err(format!("unknown firmware '{}' - pick one from the list", label))
+}
+
+/// Pinned MD5 hex for the selected firmware label (empty = not pinned).
+pub fn firmware_md5_for(label: &str) -> Option<&'static str> {
+    firmware_url(label).ok().map(|f| f.md5)
 }
 
 /// Direct download of an official HFW PUP. `save_path` is a file path the
@@ -541,7 +541,7 @@ mod tests {
     #[test]
     fn firmware_list_has_latest_and_previous() {
         assert!(firmware_url("HFW 4.93.1 (latest)").is_ok());
-        assert!(firmware_url("HFW 4.92.1 (previous)").is_ok());
+        assert!(firmware_url("HFW 4.92.1 (previous)").is_err());
         assert!(firmware_url("Evilnat 4.93 CFW PEX").is_ok());
         assert!(firmware_url("Evilnat 4.93 CFW PEX NoBD").is_ok());
         assert!(firmware_url("Evilnat 4.93 CFW PEX NoBD+NoBT").is_ok());
@@ -549,7 +549,8 @@ mod tests {
         assert_eq!(firmware_url("Evilnat 4.93 CFW PEX NoBD").unwrap().md5, "76baeb2e3418a097591234346fc7252f");
         assert_eq!(firmware_url("Evilnat 4.93 CFW PEX NoBT").unwrap().md5, "9aa06db32ff26abbed5ff4e9bef76381");
         assert_eq!(firmware_url("Evilnat 4.93 CFW PEX").unwrap().md5, "6be91f62e3ca6a65a273199103c43ef5");
+        assert_eq!(firmware_md5_for("HFW 4.93.1 (latest)"), Some("d5b1f953972d0fbbba5981181d5dd086"));
         assert!(firmware_url("nonsense").is_err());
-        assert_eq!(FIRMWARE_VERSIONS.len(), 6);
+        assert_eq!(FIRMWARE_VERSIONS.len(), 5);
     }
 }

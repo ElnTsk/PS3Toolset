@@ -2906,7 +2906,8 @@ fn all_tools() -> Vec<ToolDef> {
         ToolDef { name: "Firmware Downloader", desc: "Download HFW hybrid firmware (HEN) and Evilnat 4.93 CFW PEX builds straight to disk, MD5 checked", category: "Firmware Downloader", color: teal,
             native_func: "firmware_download",
             fields: vec![
-                FieldDef { label: "Firmware", kind: FieldKind::Combo(&["HFW 4.93.1 (latest)", "HFW 4.92.1 (previous)", "Evilnat 4.93 CFW PEX", "Evilnat 4.93 CFW PEX NoBD", "Evilnat 4.93 CFW PEX NoBD+NoBT", "Evilnat 4.93 CFW PEX NoBT"]) },
+                FieldDef { label: "Firmware", kind: FieldKind::Combo(&["HFW 4.93.1 (latest)", "Evilnat 4.93 CFW PEX", "Evilnat 4.93 CFW PEX NoBD", "Evilnat 4.93 CFW PEX NoBD+NoBT", "Evilnat 4.93 CFW PEX NoBT"]) },
+                FieldDef { label: "MD5 to check (paste, auto-verified)", kind: FieldKind::Entry },
                 FieldDef { label: "Save PUP as (blank = choose on run)", kind: FieldKind::Save(&[("PS3 firmware PUP", "*.PUP")]) },
             ]},
     ]
@@ -8799,6 +8800,69 @@ fn show_runner_mode(
         });
         ui.add_space(8.0);
         show_fields(ui, &mut runner.fields);
+        // Firmware Downloader: live MD5 check. Whatever is pasted into the
+        // MD5 box is compared against the selected firmware's pinned hash on
+        // every frame - green tick on match, red cross on mismatch, amber when
+        // the text is not 32 hex digits. Empty box shows the pinned hash.
+        if runner.native_func == "firmware_download" {
+            let val_of = |label: &str| -> String {
+                runner
+                    .fields
+                    .iter()
+                    .find(|(d, _)| d.label == label)
+                    .and_then(|(_, v)| match v {
+                        FieldValue::Text(t) => Some(t.trim().to_string()),
+                        _ => None,
+                    })
+                    .unwrap_or_default()
+            };
+            let selected = val_of("Firmware");
+            let pasted = val_of("MD5 to check (paste, auto-verified)");
+            let expected = extras::firmware_md5_for(&selected).unwrap_or("");
+            let green = egui::Color32::from_rgb(134, 239, 172);
+            let red = egui::Color32::from_rgb(248, 113, 113);
+            let amber = egui::Color32::from_rgb(245, 158, 11);
+            let muted = egui::Color32::from_rgb(100, 116, 139);
+            let label_w = label_column_width(ui, &runner.fields);
+            ui.horizontal(|ui| {
+                ui.add_space(label_w + 8.0);
+                if expected.is_empty() {
+                    ui.label(egui::RichText::new("MD5 not pinned for this entry").color(amber).size(12.0));
+                } else if pasted.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!("\u{2714} MD5 check: {} (pinned)", expected))
+                            .color(green)
+                            .size(12.0)
+                            .strong(),
+                    );
+                } else {
+                    let p = pasted.to_ascii_lowercase();
+                    if p.len() != 32 || !p.chars().all(|c| c.is_ascii_hexdigit()) {
+                        ui.label(
+                            egui::RichText::new(format!("\u{2716} not an MD5 - need 32 hex chars (got {})", pasted.len()))
+                                .color(amber)
+                                .size(12.0)
+                                .strong(),
+                        );
+                    } else if p == expected.to_ascii_lowercase() {
+                        ui.label(
+                            egui::RichText::new(format!("\u{2714} MD5 matches {}", expected))
+                                .color(green)
+                                .size(12.0)
+                                .strong(),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(format!("\u{2716} does not match - expected {}", expected))
+                                .color(red)
+                                .size(12.0)
+                                .strong(),
+                        );
+                    }
+                }
+                let _ = muted;
+            });
+        }
     }
 
     ui.add_space(10.0);
