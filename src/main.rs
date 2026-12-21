@@ -179,6 +179,12 @@ pub(crate) fn deep() -> egui::Color32 {
     unpack_rgb(DEEP_RGB.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Theme border, lightened a touch - the permanent outline for input boxes
+/// and small ghost buttons so they read as boxes at rest, not only on hover.
+fn border_light() -> egui::Color32 {
+    mix_rgb(egui::Color32::from_rgb(255, 255, 255), border(), 0.22)
+}
+
 fn theme_file() -> Option<PathBuf> {
     assoc::roaming().map(|d| d.join("theme.txt"))
 }
@@ -672,6 +678,9 @@ struct ToolRunner {
     /// opened from the window; `None` in the headless and test paths, which
     /// never touch the licence tools.
     identity: Option<identity::Identity>,
+    /// Last firmware entry selected on the Firmware Downloader page, so the
+    /// MD5 box is refilled when the selection changes.
+    fw_last: String,
 }
 
 enum FieldValue {
@@ -716,6 +725,7 @@ impl ToolRunner {
                 panels::PanelState::seeded(&spec)
             }),
             identity: None,
+            fw_last: String::new(),
         }
     }
 
@@ -5897,10 +5907,19 @@ fn show_field_row(ui: &mut egui::Ui, fdef: &FieldDef, fval: &mut FieldValue, lab
                     _ => 0.0,
                 };
 
-                let te = egui::TextEdit::singleline(s)
-                    .desired_width((rest - pickers).max(80.0))
-                    .text_color(egui::Color32::WHITE);
-                ui.add(te);
+                egui::Frame::NONE
+                    .fill(card())
+                    .stroke(egui::Stroke::new(1.0, border_light()))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(6, 3))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(s)
+                                .frame(false)
+                                .desired_width((rest - pickers - 14.0).max(70.0))
+                                .text_color(egui::Color32::WHITE),
+                        );
+                    });
 
                 match &fdef.kind {
                     FieldKind::File(spec) => {
@@ -5966,7 +5985,8 @@ fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(
         egui::Button::new(egui::RichText::new(text).color(dim).size(12.0))
             .fill(egui::Color32::TRANSPARENT)
-            .stroke(egui::Stroke::NONE)
+            .stroke(egui::Stroke::new(1.0, border_light()))
+            .corner_radius(4)
             .min_size(egui::vec2(0.0, 22.0)),
     )
 }
@@ -5975,6 +5995,92 @@ fn show_fields(ui: &mut egui::Ui, fields: &mut Vec<(FieldDef, FieldValue)>) {
     let label_w = label_column_width(ui, fields);
     for (fdef, fval) in fields.iter_mut() {
         show_field_row(ui, fdef, fval, label_w);
+    }
+}
+
+/// Firmware Downloader form: the MD5 box is auto-filled with the selected
+/// firmware's pinned hash, turns green when the text matches it and red when
+/// it does not. Other rows are the normal field rows.
+fn firmware_fields_ui(ui: &mut egui::Ui, runner: &mut ToolRunner) {
+    let text_of = |fields: &Vec<(FieldDef, FieldValue)>, label: &str| -> String {
+        fields
+            .iter()
+            .find(|(d, _)| d.label == label)
+            .and_then(|(_, v)| match v {
+                FieldValue::Text(t) => Some(t.trim().to_string()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    let md5_label = "MD5 to check (paste, auto-verified)";
+    let selected = text_of(&runner.fields, "Firmware");
+    let expected = extras::firmware_md5_for(&selected).unwrap_or("").to_string();
+    let need_fill = runner.fw_last != selected || text_of(&runner.fields, md5_label).is_empty();
+    if runner.fw_last != selected {
+        runner.fw_last = selected.clone();
+    }
+    if need_fill && !expected.is_empty() {
+        if let Some((_, FieldValue::Text(t))) = runner.fields.iter_mut().find(|(d, _)| d.label == md5_label) {
+            *t = expected.clone();
+        }
+    }
+    let label_w = label_column_width(ui, &runner.fields);
+    let green = egui::Color32::from_rgb(34, 197, 94);
+    let red = egui::Color32::from_rgb(239, 68, 68);
+    for (fdef, fval) in runner.fields.iter_mut() {
+        if fdef.label != md5_label {
+            show_field_row(ui, fdef, fval, label_w);
+            continue;
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.allocate_ui_with_layout(
+                egui::vec2(label_w, 22.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(fdef.label)
+                                .color(egui::Color32::from_rgb(148, 163, 184))
+                                .size(12.0),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(fdef.label);
+                },
+            );
+            let rest = (ui.available_width() - 8.0).max(120.0);
+            if let FieldValue::Text(s) = fval {
+                let t = s.trim().to_ascii_lowercase();
+                let (fill, txt) = if t.is_empty() || expected.is_empty() {
+                    (card(), egui::Color32::WHITE)
+                } else if t == expected.to_ascii_lowercase() {
+                    (
+                        mix_rgb(green, card(), 0.30),
+                        egui::Color32::from_rgb(220, 252, 231),
+                    )
+                } else {
+                    (
+                        mix_rgb(red, card(), 0.32),
+                        egui::Color32::from_rgb(254, 226, 226),
+                    )
+                };
+                egui::Frame::NONE
+                    .fill(fill)
+                    .stroke(egui::Stroke::new(1.0, border_light()))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(6, 3))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(s)
+                                .frame(false)
+                                .desired_width((rest - 14.0).max(70.0))
+                                .text_color(txt),
+                        );
+                    });
+            }
+        });
+        ui.add_space(3.0);
     }
 }
 
@@ -8799,69 +8905,10 @@ fn show_runner_mode(
             }
         });
         ui.add_space(8.0);
-        show_fields(ui, &mut runner.fields);
-        // Firmware Downloader: live MD5 check. Whatever is pasted into the
-        // MD5 box is compared against the selected firmware's pinned hash on
-        // every frame - green tick on match, red cross on mismatch, amber when
-        // the text is not 32 hex digits. Empty box shows the pinned hash.
         if runner.native_func == "firmware_download" {
-            let val_of = |label: &str| -> String {
-                runner
-                    .fields
-                    .iter()
-                    .find(|(d, _)| d.label == label)
-                    .and_then(|(_, v)| match v {
-                        FieldValue::Text(t) => Some(t.trim().to_string()),
-                        _ => None,
-                    })
-                    .unwrap_or_default()
-            };
-            let selected = val_of("Firmware");
-            let pasted = val_of("MD5 to check (paste, auto-verified)");
-            let expected = extras::firmware_md5_for(&selected).unwrap_or("");
-            let green = egui::Color32::from_rgb(134, 239, 172);
-            let red = egui::Color32::from_rgb(248, 113, 113);
-            let amber = egui::Color32::from_rgb(245, 158, 11);
-            let muted = egui::Color32::from_rgb(100, 116, 139);
-            let label_w = label_column_width(ui, &runner.fields);
-            ui.horizontal(|ui| {
-                ui.add_space(label_w + 8.0);
-                if expected.is_empty() {
-                    ui.label(egui::RichText::new("MD5 not pinned for this entry").color(amber).size(12.0));
-                } else if pasted.is_empty() {
-                    ui.label(
-                        egui::RichText::new(format!("\u{2714} MD5 check: {} (pinned)", expected))
-                            .color(green)
-                            .size(12.0)
-                            .strong(),
-                    );
-                } else {
-                    let p = pasted.to_ascii_lowercase();
-                    if p.len() != 32 || !p.chars().all(|c| c.is_ascii_hexdigit()) {
-                        ui.label(
-                            egui::RichText::new(format!("\u{2716} not an MD5 - need 32 hex chars (got {})", pasted.len()))
-                                .color(amber)
-                                .size(12.0)
-                                .strong(),
-                        );
-                    } else if p == expected.to_ascii_lowercase() {
-                        ui.label(
-                            egui::RichText::new(format!("\u{2714} MD5 matches {}", expected))
-                                .color(green)
-                                .size(12.0)
-                                .strong(),
-                        );
-                    } else {
-                        ui.label(
-                            egui::RichText::new(format!("\u{2716} does not match - expected {}", expected))
-                                .color(red)
-                                .size(12.0)
-                                .strong(),
-                        );
-                    }
-                }
-                let _ = muted;
-            });
+            firmware_fields_ui(ui, runner);
+        } else {
+            show_fields(ui, &mut runner.fields);
         }
     }
 
