@@ -9073,30 +9073,26 @@ fn show_runner_mode(
     });
 
     ui.add_space(8.0);
-    output_console(ui, runner);
-
-    // The drop zone sits in the dead space under the page's own controls, not
-    // as a strip across the top. A strip at the top pushed everything down to
-    // say something the reader only needs once, and on a page with two fields
-    // it was the loudest thing on screen. Down here it fills what is left, the
-    // same way the hex editor's empty body does - and on a page that is already
-    // full it draws nothing at all, because the fields are the hint.
-    drop_zone(ui, runner);
+    output_pane(ui, runner);
 
     close
 }
 
-/// The output console.
+/// The output pane: the console and the drop target are one box.
 ///
-/// Two shapes, because "no output yet" and "here is a run" are different
-/// screens. An empty console is a single muted line, not a black well the height
-/// of three buttons - a pane that says nothing should not take the room of a
-/// pane that says something. Once there is text it becomes a real console: dark
-/// inset, monospace, scrolling, selectable, capped at 200 px so a long run never
-/// pushes the page's own controls out of the window.
-fn output_console(ui: &mut egui::Ui, runner: &ToolRunner) {
+/// It fills whatever height the page's own controls leave behind. With no
+/// output yet on a page that takes drops, the box is the drop target - drop a
+/// file on it (or anywhere on the window) and the tool runs, and the run's
+/// output replaces the hint in the same box. A page with nothing to drop on
+/// shows the same console, sized the same way. The old layout capped the
+/// console at 200 px and floated a separate hint panel under it, which left a
+/// small window into the output and a dead strip of page under it.
+fn output_pane(ui: &mut egui::Ui, runner: &ToolRunner) {
     let text = lock_runner(&runner.output, "output").clone();
-    if text.trim().is_empty() {
+    let has_output = !text.trim().is_empty();
+    let drop = if has_output { None } else { drop_banner_text(runner) };
+
+    if !has_output && drop.is_none() {
         ui.label(
             egui::RichText::new(lang::tr(lang::NO_OUTPUT))
                 .color(egui::Color32::from_rgb(71, 85, 105))
@@ -9106,31 +9102,76 @@ fn output_console(ui: &mut egui::Ui, runner: &ToolRunner) {
         return;
     }
 
-    egui::Frame::NONE
-        .fill(deep())
-        .stroke(egui::Stroke::new(1.0, border()))
-        .corner_radius(egui::CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            egui::ScrollArea::vertical()
-                .id_salt("tool_output_console")
-                .max_height(200.0)
-                .auto_shrink([false, true])
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&text)
-                                .monospace()
-                                .size(11.5)
-                                .color(egui::Color32::from_rgb(148, 163, 184)),
-                        )
-                        .selectable(true)
-                        .wrap(),
-                    );
-                });
-        });
+    // Fill what the page left. A floor keeps the box usable on a short window;
+    // 12 px below is the page's own bottom stop.
+    const BELOW: f32 = 12.0;
+    const MIN_H: f32 = 140.0;
+    let height = (ui.available_height() - BELOW).max(MIN_H);
+    let width = ui.available_width().max(240.0);
+
+    let hovering = drop.is_some() && ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+    let (fill, weight, edge) = if hovering {
+        (accent_hover_bg(), 1.5, accent_text())
+    } else if drop.is_some() {
+        (deep(), 1.0, with_alpha(accent_text(), 70))
+    } else {
+        (deep(), 1.0, border())
+    };
+
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 6.0, fill);
+    painter.rect_stroke(rect, 6.0, egui::Stroke::new(weight, edge), egui::StrokeKind::Inside);
+
+    if has_output {
+        // The console lives inside the same box: monospace, selectable,
+        // scrolling in the full height instead of a 200 px window.
+        let inner = rect.shrink2(egui::vec2(10.0, 8.0));
+        let mut area = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        egui::ScrollArea::vertical()
+            .id_salt("tool_output_console")
+            .max_height(inner.height())
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(&mut area, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&text)
+                            .monospace()
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                    )
+                    .selectable(true)
+                    .wrap(),
+                );
+            });
+        return;
+    }
+
+    // The drop hint, centred in the same box.
+    if let Some((line, sub)) = drop {
+        let p = ui.painter();
+        p.text(
+            rect.center() - egui::vec2(0.0, 9.0),
+            egui::Align2::CENTER_CENTER,
+            line,
+            egui::FontId::proportional(15.0),
+            egui::Color32::from_rgb(203, 213, 225),
+        );
+        if !sub.is_empty() {
+            p.text(
+                rect.center() + egui::vec2(0.0, 10.0),
+                egui::Align2::CENTER_CENTER,
+                sub,
+                egui::FontId::proportional(11.0),
+                egui::Color32::from_rgb(85, 100, 122),
+            );
+        }
+    }
 }
 
 // ── Drag and drop ───────────────────────────────────────────────────
@@ -9311,106 +9352,6 @@ fn take_autostart(runner: &mut ToolRunner, is_running: bool, can_run: bool) -> b
     }
     runner.autostart = false;
     !is_running && can_run
-}
-
-/// The drop zone itself.
-///
-/// A panel in the empty space the page's own controls leave behind, framed in
-/// the same cyan the app uses for live controls. While files are held over the
-/// window it fills in and thickens, so a reader who is mid-drag can see the page
-/// is armed before they let go. The line inside names what the release will do.
-///
-/// Height is the leftover space, clamped: a page with a couple of fields gets a
-/// box roughly the size of the hex editor's, a page that already fills the
-/// window gets nothing. A 58 px strip across the top - where this used to live -
-/// said the same thing while pushing every control down and reading as the
-/// loudest element on a two-field form.
-fn drop_zone(ui: &mut egui::Ui, runner: &ToolRunner) {
-    let Some((line, sub)) = drop_banner_text(runner) else {
-        return;
-    };
-
-    // Below this there is no room for a panel, only a sliver. Say nothing: the
-    // inputs are right there, and a squeezed box reads as a broken widget.
-    const MIN_H: f32 = 96.0;
-    const MAX_H: f32 = 150.0;
-
-    let outer_width = ui.available_width().max(240.0);
-    let leftover = ui.available_height();
-    // The gap above the panel is real height, not padding drawn on top of the
-    // next widget: a page whose last control is the output console ends in a
-    // filled box, and a filled box with 2 px under it reads as one surface with
-    // a seam. Budget the gap first, then decide whether a panel still fits.
-    const GAP: f32 = 22.0;
-    const BELOW: f32 = 12.0;
-    if !(leftover >= MIN_H + GAP + BELOW) {
-        return;
-    }
-    // Inset from the page edges rather than full-bleed, and capped: this is a
-    // hint that the page takes a drop, not a workspace. It used to grow to
-    // 340 px and became the largest thing on a two-field page.
-    ui.add_space(GAP);
-    // Measured against the page rect, not `available_width()`: a page that
-    // indents its fields (or has a scrollbar) reports a narrower available
-    // width, and centring on that pushed the panel off the column by up to
-    // 17 px. The panel is centred on the page, so measure the page.
-    let page = ui.max_rect();
-    let width = (page.width() - 24.0).clamp(240.0, 720.0);
-    let height = (leftover - GAP - BELOW).clamp(MIN_H, MAX_H);
-
-    // Sit the panel in the middle of what is left, not on the first line of it.
-    // Two fields and a console leave 400-500 px of dead space on most pages;
-    // a panel pinned to the top of that reads as an unfinished layout, and the
-    // one thing the page is inviting a drop into ends up nearest the controls
-    // and furthest from the eye. `slot` is the leftover minus the gap above and
-    // the floor stop below, so centring inside it can never close the gap.
-    let slot = (leftover - GAP - BELOW).min(1400.0);
-    let (outer, _) =
-        ui.allocate_exact_size(egui::vec2(outer_width, slot), egui::Sense::hover());
-    let rect = egui::Rect::from_center_size(
-        egui::pos2(page.center().x, outer.center().y),
-        egui::vec2(width, height),
-    );
-
-    let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
-    let (fill, edge, weight) = if hovering {
-        (
-            accent_hover_bg(),
-            accent_text(),
-            1.5,
-        )
-    } else {
-        (
-            deep(),
-            with_alpha(accent_text(), 70),
-            1.0,
-        )
-    };
-
-    let painter = ui.painter();
-    painter.rect_filled(rect, 8.0, fill);
-    painter.rect_stroke(
-        rect,
-        8.0,
-        egui::Stroke::new(weight, edge),
-        egui::StrokeKind::Inside,
-    );
-    painter.text(
-        rect.center() - egui::vec2(0.0, 9.0),
-        egui::Align2::CENTER_CENTER,
-        line,
-        egui::FontId::proportional(15.0),
-        egui::Color32::from_rgb(203, 213, 225),
-    );
-    if !sub.is_empty() {
-        painter.text(
-            rect.center() + egui::vec2(0.0, 10.0),
-            egui::Align2::CENTER_CENTER,
-            sub,
-            egui::FontId::proportional(11.0),
-            egui::Color32::from_rgb(85, 100, 122),
-        );
-    }
 }
 
 /// The hex editor's empty body, as a drop target.
