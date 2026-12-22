@@ -746,6 +746,11 @@ pub fn pkg_extract(
         };
         let extract_loop = |report: bool, cb: Option<&dyn Fn(u32, &str)>| {
             let mut src: Option<fs::File> = None;
+            // One buffer pair per worker, reused for every slice: a large
+            // package is thousands of slices, and a fresh zeroed 1 MiB pair
+            // per slice was pure allocator churn on a low-end machine.
+            let mut buf = vec![0u8; SLICE];
+            let mut dec = vec![0u8; SLICE];
             loop {
                 if failed.load(std::sync::atomic::Ordering::Relaxed) { break; }
                 let ji = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -758,17 +763,17 @@ pub fn pkg_extract(
                     }
                     let file = src.as_mut().unwrap();
                     file.seek(SeekFrom::Start(hdr.data_offset + entry.file_offset + job.off as u64))?;
-                    let mut buf = vec![0u8; job.len];
-                    file.read_exact(&mut buf)?;
+                    let buf = &mut buf[..job.len];
+                    file.read_exact(buf)?;
                     let mut counter = pkg_build_counter(&hdr);
                     pkg_advance_counter(&mut counter, job.block);
-                    let mut dec = vec![0u8; job.len];
+                    let dec = &mut dec[..job.len];
                     match &cipher {
-                        Some(c) => aes_ctr_xor(c, &mut counter, &buf, &mut dec),
-                        None => sha1_ctr_xor(&mut counter, &buf, &mut dec),
+                        Some(c) => aes_ctr_xor(c, &mut counter, buf, dec),
+                        None => sha1_ctr_xor(&mut counter, buf, dec),
                     }
                     let dst = fs::OpenOptions::new().write(true).open(&out_paths[job.entry])?;
-                    write_at_all(&dst, &dec, job.off as u64)
+                    write_at_all(&dst, dec, job.off as u64)
                 })();
                 match res {
                     Ok(()) => {
@@ -828,15 +833,18 @@ pub fn pkg_contentid(path: &Path, new_id: Option<&str>) -> io::Result<String> {
         if id.len() > 0x24 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Content ID too long"));
         }
-        let mut data = fs::read(path)?;
-        if data.len() < 0x30 + 0x24 {
+        // Patch the 0x24-byte content id field in place. Reading the whole
+        // package into memory and writing it back meant 8 GB of RAM to change
+        // 36 bytes of a 4 GB package.
+        let mut f = fs::OpenOptions::new().read(true).write(true).open(path)?;
+        if f.metadata()?.len() < 0x30 + 0x24 {
             return Err(io::Error::new(io::ErrorKind::InvalidData,
                 "file is too small to hold a PKG header (need at least 0x54 bytes)"));
         }
         let mut padded = [0u8; 0x24];
         padded[..id.len()].copy_from_slice(id.as_bytes());
-        data[0x30..0x30 + 0x24].copy_from_slice(&padded);
-        fs::write(path, &data)?;
+        f.seek(SeekFrom::Start(0x30))?;
+        f.write_all(&padded)?;
         Ok(format!("Content ID set to: {}", id))
     } else {
         let mut f = fs::File::open(path)?;
@@ -1054,9 +1062,58 @@ pub fn pup_extract(path: &Path, output_dir: Option<&Path>, progress: Option<&dyn
 const ISO_SECTOR: usize = 2048;
 const WRITE_CHUNK: usize = 1 << 20;
 
+/// Random-access reader for an ISO image: only the sectors a walk asks for
+/// are read, so a 40 GB image costs the same memory as a 40 MB one. The old
+/// code slurped the whole image with fs::read before touching a byte of it.
+struct IsoReader {
+    f: fs::File,
+    len: u64,
+}
+
+impl IsoReader {
+    fn open(path: &Path) -> io::Result<Self> {
+        let f = fs::File::open(path)?;
+        let len = f.metadata()?.len();
+        Ok(Self { f, len })
+    }
+
+    /// Up to `len` bytes at `off`, clamped to the file end.
+    fn read_at(&mut self, off: u64, len: usize) -> io::Result<Vec<u8>> {
+        if off >= self.len { return Ok(Vec::new()); }
+        let n = std::cmp::min(len as u64, self.len - off) as usize;
+        let mut buf = vec![0u8; n];
+        self.f.seek(SeekFrom::Start(off))?;
+        self.f.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    fn sector(&mut self, n: u64) -> Option<Vec<u8>> {
+        let off = n.checked_mul(ISO_SECTOR as u64)?;
+        if off + ISO_SECTOR as u64 > self.len { return None; }
+        self.read_at(off, ISO_SECTOR).ok()
+    }
+}
+
+/// Copy one file extent out of the image in 1 MiB slices. The old extractor
+/// wrote `&data[start..end]` - a slice of the whole-image buffer.
+fn iso_copy_extent(iso: &mut IsoReader, start: u64, size: u64, out_path: &Path) -> io::Result<()> {
+    let mut out = fs::File::create(out_path)?;
+    iso.f.seek(SeekFrom::Start(start))?;
+    let mut buf = vec![0u8; WRITE_CHUNK];
+    let mut left = size;
+    while left > 0 {
+        let want = std::cmp::min(left, buf.len() as u64) as usize;
+        let n = iso.f.read(&mut buf[..want])?;
+        if n == 0 { break; }
+        out.write_all(&buf[..n])?;
+        left -= n as u64;
+    }
+    Ok(())
+}
+
 pub fn iso_extract(iso_path: &Path, output_dir: Option<&Path>, progress: Option<&dyn Fn(u32, &str)>) -> io::Result<Vec<String>> {
-    let total_size = fs::metadata(iso_path)?.len();
-    let data = fs::read(iso_path)?;
+    let mut iso = IsoReader::open(iso_path)?;
+    let total_size = iso.len;
 
     let out_dir = match output_dir {
         Some(d) => d.to_path_buf(),
@@ -1067,32 +1124,31 @@ pub fn iso_extract(iso_path: &Path, output_dir: Option<&Path>, progress: Option<
     };
     fs::create_dir_all(&out_dir)?;
 
-    if data.len() < 17 * ISO_SECTOR {
+    if total_size < (17 * ISO_SECTOR) as u64 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "ISO too small for a volume descriptor"));
     }
 
     // Walk the descriptor set once. The primary tree gives 8.3 names, which
     // mangles anything a PS3 game actually ships (NPWR00001_00, USRDIR/data),
     // so a Joliet sibling wins when the image has one.
-    let mut primary: Option<(usize, usize)> = None;
-    let mut joliet: Option<(usize, usize)> = None;
-    for s in 16..64usize {
-        let off = match s.checked_mul(ISO_SECTOR) { Some(o) => o, None => break };
-        let d = match data.get(off..off + ISO_SECTOR) { Some(d) => d, None => break };
+    let mut primary: Option<(u64, u64)> = None;
+    let mut joliet: Option<(u64, u64)> = None;
+    for s in 16..64u64 {
+        let d = match iso.sector(s) { Some(d) => d, None => break };
         if &d[1..6] != b"CD001" { break; }
         match d[0] {
             1 => {
                 let r = &d[156..190];
                 primary = Some((
-                    u32::from_le_bytes(r[2..6].try_into().unwrap()) as usize,
-                    u32::from_le_bytes(r[10..14].try_into().unwrap()) as usize,
+                    u32::from_le_bytes(r[2..6].try_into().unwrap()) as u64,
+                    u32::from_le_bytes(r[10..14].try_into().unwrap()) as u64,
                 ));
             }
             2 if d[88] == b'%' && d[89] == b'/' => {
                 let r = &d[156..190];
                 joliet = Some((
-                    u32::from_le_bytes(r[2..6].try_into().unwrap()) as usize,
-                    u32::from_le_bytes(r[10..14].try_into().unwrap()) as usize,
+                    u32::from_le_bytes(r[2..6].try_into().unwrap()) as u64,
+                    u32::from_le_bytes(r[10..14].try_into().unwrap()) as u64,
                 ));
             }
             255 => break,
@@ -1108,7 +1164,7 @@ pub fn iso_extract(iso_path: &Path, output_dir: Option<&Path>, progress: Option<
 
     let mut extracted = Vec::new();
     let mut bytes_done = 0u64;
-    iso_extract_dir(&data, root_lba, root_size, &out_dir, &mut extracted, &progress, total_size,
+    iso_extract_dir(&mut iso, root_lba, root_size, &out_dir, &mut extracted, &progress, total_size,
                     &mut bytes_done, use_joliet);
 
     if let Some(cb) = &progress { cb(100, &format!("Done -- {} files extracted", extracted.len())); }
@@ -1138,84 +1194,86 @@ fn iso_rec_name(raw: &[u8], joliet: bool) -> String {
 }
 
 fn iso_extract_dir(
-    data: &[u8], lba: usize, size: usize, out_dir: &Path,
+    iso: &mut IsoReader, lba: u64, size: u64, out_dir: &Path,
     extracted: &mut Vec<String>, progress: &Option<&dyn Fn(u32, &str)>,
     total_size: u64, bytes_done: &mut u64, joliet: bool,
 ) {
-    // Directory extents are read from the image, so every product here is
-    // checked rather than multiplied blind.
-    let base = match lba.checked_mul(ISO_SECTOR) { Some(b) => b, None => return };
-    let mut pos = 0usize;
+    // Directory extents are read from the image one sector at a time: a record
+    // never crosses a sector boundary, so the whole extent never has to sit in
+    // memory. Every product here is checked rather than multiplied blind.
+    let Some(base) = lba.checked_mul(ISO_SECTOR as u64) else { return };
+    if base >= iso.len { return; }
+    let end = std::cmp::min(base.saturating_add(size), iso.len);
+    let mut pos = base;
 
-    while pos < size {
-        if base + pos >= data.len() { break; }
-        let rec_len = data[base + pos] as usize;
-        if rec_len == 0 {
-            let next = ((pos / ISO_SECTOR) + 1) * ISO_SECTOR;
-            if next >= size { break; }
-            pos = next;
-            continue;
-        }
-        if base + pos + rec_len > data.len() { break; }
+    while pos < end {
+        let chunk_len = std::cmp::min(ISO_SECTOR as u64, end - pos) as usize;
+        let sec = match iso.read_at(pos, chunk_len) { Ok(s) => s, Err(_) => return };
+        let mut off = 0usize;
+        while off < sec.len() {
+            let rec_len = sec[off] as usize;
+            if rec_len == 0 { break; } // zero = padding to the next sector
+            if off + rec_len > sec.len() { break; }
+            let rec = &sec[off..off + rec_len];
+            // A record shorter than its own fixed header, or one whose name
+            // length points past the record, is corrupt: step over it rather
+            // than slicing through the next record's bytes.
+            if rec_len < 34 {
+                off += rec_len;
+                continue;
+            }
+            let file_lba = u32::from_le_bytes(rec[2..6].try_into().unwrap()) as u64;
+            let file_size = u32::from_le_bytes(rec[10..14].try_into().unwrap()) as u64;
+            let flags = rec[25];
+            let name_len = rec[32] as usize;
+            if name_len == 0 || 33 + name_len > rec_len {
+                off += rec_len;
+                continue;
+            }
+            let name_bytes = &rec[33..33 + name_len];
 
-        let rec = &data[base + pos..base + pos + rec_len];
-        // A record shorter than its own fixed header, or one whose name length
-        // points past the record, is corrupt: step over it rather than slicing
-        // through the next record's bytes.
-        if rec_len < 34 {
-            pos += rec_len;
-            continue;
-        }
-        let file_lba = u32::from_le_bytes(rec[2..6].try_into().unwrap()) as usize;
-        let file_size = u32::from_le_bytes(rec[10..14].try_into().unwrap()) as usize;
-        let flags = rec[25];
-        let name_len = rec[32] as usize;
-        if name_len == 0 || 33 + name_len > rec_len {
-            pos += rec_len;
-            continue;
-        }
-        let name_bytes = &rec[33..33 + name_len];
+            if name_len == 1 && (name_bytes[0] == 0 || name_bytes[0] == 1) {
+                off += rec_len;
+                continue;
+            }
+            // Joliet's self/parent entries are a single UCS-2 code unit.
+            if joliet && name_len == 2
+                && ((name_bytes[0] == 0 && name_bytes[1] == 0) || (name_bytes[0] == 0 && name_bytes[1] == 1))
+            {
+                off += rec_len;
+                continue;
+            }
 
-        if name_len == 1 && (name_bytes[0] == 0 || name_bytes[0] == 1) {
-            pos += rec_len;
-            continue;
-        }
-        // Joliet's self/parent entries are a single UCS-2 code unit.
-        if joliet && name_len == 2
-            && ((name_bytes[0] == 0 && name_bytes[1] == 0) || (name_bytes[0] == 0 && name_bytes[1] == 1))
-        {
-            pos += rec_len;
-            continue;
-        }
+            let name = iso_rec_name(name_bytes, joliet);
+            if name.is_empty() || name == "." || name == ".." { off += rec_len; continue; }
 
-        let name = iso_rec_name(name_bytes, joliet);
-        if name.is_empty() || name == "." || name == ".." { pos += rec_len; continue; }
+            let is_dir = (flags & 0x02) != 0;
+            // Names come from the image, so they are untrusted: an entry called
+            // ".." or "..\..\Windows" must not steer the write outside the output
+            // directory. `safe_component` flattens the name to one leaf.
+            let out_path = out_dir.join(safe_component(&name));
 
-        let is_dir = (flags & 0x02) != 0;
-        // Names come from the image, so they are untrusted: an entry called
-        // ".." or "..\..\Windows" must not steer the write outside the output
-        // directory. `safe_component` flattens the name to one leaf.
-        let out_path = out_dir.join(safe_component(&name));
-
-        if is_dir {
-            let _ = fs::create_dir_all(&out_path);
-            iso_extract_dir(data, file_lba, file_size, &out_path, extracted, progress, total_size, bytes_done, joliet);
-        } else {
-            if let Some(parent) = out_path.parent() { let _ = fs::create_dir_all(parent); }
-            if let (Some(start), Some(end)) = (file_lba.checked_mul(ISO_SECTOR),
-                                               file_lba.checked_mul(ISO_SECTOR).and_then(|s| s.checked_add(file_size))) {
-                if end <= data.len() {
-                    let _ = fs::write(&out_path, &data[start..end]);
-                    extracted.push(out_path.to_string_lossy().to_string());
-                    *bytes_done += file_size as u64;
-                    if let Some(cb) = progress {
-                        let pct = (*bytes_done * 100 / std::cmp::max(total_size, 1)) as u32;
-                        cb(std::cmp::min(pct, 100), &name);
+            if is_dir {
+                let _ = fs::create_dir_all(&out_path);
+                iso_extract_dir(iso, file_lba, file_size, &out_path, extracted, progress, total_size, bytes_done, joliet);
+            } else {
+                if let Some(parent) = out_path.parent() { let _ = fs::create_dir_all(parent); }
+                if let (Some(start), Some(endp)) = (file_lba.checked_mul(ISO_SECTOR as u64),
+                                                    file_lba.checked_mul(ISO_SECTOR as u64).and_then(|s| s.checked_add(file_size))) {
+                    if endp <= iso.len {
+                        let _ = iso_copy_extent(iso, start, file_size, &out_path);
+                        extracted.push(out_path.to_string_lossy().to_string());
+                        *bytes_done += file_size;
+                        if let Some(cb) = progress {
+                            let pct = (*bytes_done * 100 / std::cmp::max(total_size, 1)) as u32;
+                            cb(std::cmp::min(pct, 100), &name);
+                        }
                     }
                 }
             }
+            off += rec_len;
         }
-        pos += rec_len;
+        pos += ISO_SECTOR as u64;
     }
 }
 
@@ -1395,6 +1453,64 @@ fn psarc_decompress_entry(f: &mut fs::File, entry: &PsarcEntry, all_block_sizes:
     Ok(file_data)
 }
 
+/// Stream one entry's blocks straight to `out`, block by block. The old path
+/// built the whole entry in a Vec first - a 1 GB member meant 1 GB of RAM.
+fn psarc_extract_entry_to(
+    f: &mut fs::File, entry: &PsarcEntry, all_block_sizes: &[u32], block_size: u32, comp_type: &[u8; 4],
+    out: &mut fs::File,
+) -> io::Result<()> {
+    if entry.orig_size == 0 { return Ok(()); }
+    if entry.orig_size > MAX_FIELD_ALLOC {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
+            "PSARC entry claims {} bytes, which is beyond any real archive", entry.orig_size)));
+    }
+    let n_blocks = ((entry.orig_size as usize) + (block_size as usize) - 1) / (block_size as usize);
+    let start = entry.block_list_start as usize;
+    let my_sizes = all_block_sizes.get(start..).map(|s| {
+        &s[..std::cmp::min(n_blocks, s.len())]
+    }).unwrap_or(&[]);
+
+    f.seek(SeekFrom::Start(entry.start_offset))?;
+    let mut written: u64 = 0;
+
+    for (bi, &bs) in my_sizes.iter().enumerate() {
+        // Same block rules as the in-memory reader: a short tail block is
+        // legal and carries `bs == 0` raw bytes.
+        let plain_len = if bi + 1 == n_blocks {
+            (entry.orig_size as usize).saturating_sub(bi * block_size as usize)
+        } else {
+            block_size as usize
+        };
+        let chunk_out: Vec<u8> = if bs == 0 {
+            let mut chunk = vec![0u8; plain_len];
+            f.read_exact(&mut chunk)?;
+            chunk
+        } else {
+            if bs > block_size {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
+                    "PSARC block claims {} bytes, larger than the archive block size {}", bs, block_size)));
+            }
+            let mut chunk = vec![0u8; bs as usize];
+            f.read_exact(&mut chunk)?;
+            if bs < block_size && comp_type == b"zlib" {
+                // Bounded inflate: a zlib bomb stops at one block, not at RAM.
+                let mut decoder = ZlibDecoder::new(&chunk[..]).take(block_size as u64 + 1);
+                let mut decompressed = Vec::new();
+                match decoder.read_to_end(&mut decompressed) {
+                    Ok(_) if decompressed.len() as u64 <= block_size as u64 => decompressed,
+                    _ => chunk,
+                }
+            } else {
+                chunk
+            }
+        };
+        let keep = std::cmp::min(chunk_out.len() as u64, entry.orig_size.saturating_sub(written)) as usize;
+        out.write_all(&chunk_out[..keep])?;
+        written += keep as u64;
+    }
+    Ok(())
+}
+
 fn psarc_read_manifest(data: &[u8]) -> Vec<String> {
     String::from_utf8_lossy(data)
         .lines()
@@ -1422,9 +1538,8 @@ pub fn psarc_extract(psarc_path: &Path, output_dir: Option<&Path>, progress: Opt
 
     for (i, entry) in entries.iter().enumerate() {
         if entry.orig_size == 0 { continue; }
-        let file_data = psarc_decompress_entry(&mut f, entry, &all_block_sizes, block_size, &comp_type)?;
-
         if i == 0 {
+            let file_data = psarc_decompress_entry(&mut f, entry, &all_block_sizes, block_size, &comp_type)?;
             manifest_paths = Some(psarc_read_manifest(&file_data));
             continue;
         }
@@ -1435,7 +1550,8 @@ pub fn psarc_extract(psarc_path: &Path, output_dir: Option<&Path>, progress: Opt
 
         let out_path = safe_join(&out_dir, &rel_path)?;
         if let Some(parent) = out_path.parent() { fs::create_dir_all(parent)?; }
-        fs::write(&out_path, &file_data)?;
+        let mut out = fs::File::create(&out_path)?;
+        psarc_extract_entry_to(&mut f, entry, &all_block_sizes, block_size, &comp_type, &mut out)?;
         extracted.push(out_path.to_string_lossy().to_string());
 
         if let Some(cb) = &progress {
@@ -1492,73 +1608,79 @@ pub fn psarc_pack(input_dir: &Path, output_path: &Path, progress: Option<&dyn Fn
     let manifest = rel_paths.join("\n").into_bytes();
     let block_size: u32 = 65536;
 
-    let mut all_data: Vec<Vec<u8>> = vec![manifest];
+    // Manifest first, then each file. Sizes come from metadata up front so the
+    // TOC/block-table area can be reserved before any byte is compressed; the
+    // data is then streamed straight to disk and the header is written last.
+    // The old packer held every file raw and compressed in memory at once.
+    let mut sizes: Vec<u64> = Vec::with_capacity(files.len() + 1);
+    sizes.push(manifest.len() as u64);
     for p in &files {
-        all_data.push(fs::read(p)?);
+        sizes.push(fs::metadata(p)?.len());
     }
-
-    let toc_entry_count = all_data.len();
+    let toc_entry_count = sizes.len();
     let toc_entry_size: u32 = 30;
-
-    let mut all_block_sizes: Vec<u32> = Vec::new();
-    let mut compressed_chunks: Vec<Vec<Vec<u8>>> = Vec::new();
-
-    for (fi, file_data) in all_data.iter().enumerate() {
-        let mut file_chunks = Vec::new();
-        let mut file_bsizes = Vec::new();
-        let len = std::cmp::max(file_data.len(), 1);
-        let mut off = 0;
-        while off < len {
-            let end = std::cmp::min(off + block_size as usize, file_data.len());
-            let raw = &file_data[off..end];
-            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-            encoder.write_all(raw)?;
-            let comp = encoder.finish()?;
-            if comp.len() < raw.len() {
-                file_bsizes.push(comp.len() as u32);
-                file_chunks.push(comp);
-            } else {
-                file_bsizes.push(0);
-                file_chunks.push(raw.to_vec());
-            }
-            off += block_size as usize;
-        }
-        all_block_sizes.extend(file_bsizes);
-        compressed_chunks.push(file_chunks);
-
-        if let Some(cb) = &progress {
-            cb((fi as u32 * 50 / std::cmp::max(toc_entry_count as u32, 1)), &format!("Compressing {}/{}", fi + 1, toc_entry_count));
-        }
-    }
-
     let block_width: u32 = if block_size <= 0xFFFF { 2 } else { 4 };
     let header_size: u64 = 32;
     let toc_size = toc_entry_count as u64 * toc_entry_size as u64;
-    let block_table_size = all_block_sizes.len() as u64 * block_width as u64;
+    let n_blocks_for = |sz: u64| std::cmp::max(1u64, (sz + block_size as u64 - 1) / block_size as u64);
+    // Zero-byte files get no blocks - the reader's block count skips them.
+    let total_blocks: u64 = sizes.iter().map(|s| if *s == 0 { 0 } else { n_blocks_for(*s) }).sum();
+    let block_table_size = total_blocks * block_width as u64;
     let data_start = header_size + toc_size + block_table_size;
 
-    let mut toc_entries: Vec<(Vec<u8>, u32, u64, u64)> = Vec::new();
+    let mut out = fs::File::create(output_path)?;
+    out.write_all(&vec![0u8; data_start as usize])?; // rewritten at the end
+    let mut all_block_sizes: Vec<u32> = Vec::with_capacity(total_blocks as usize);
+    let mut toc_entries: Vec<([u8; 16], u32, u64, u64)> = Vec::with_capacity(toc_entry_count);
     let mut current_offset = data_start;
     let mut block_list_idx: u32 = 0;
 
-    for (i, file_data) in all_data.iter().enumerate() {
+    for (fi, &orig_size) in sizes.iter().enumerate() {
         let mut hasher = Md5::new();
-        hasher.update(file_data);
-        let md5 = hasher.finalize().to_vec();
-        let orig_size = file_data.len() as u64;
-        let n_blocks = std::cmp::max(1, (orig_size as u32 + block_size - 1) / block_size);
-
-        toc_entries.push((md5, block_list_idx, orig_size, current_offset));
-
-        for chunk in &compressed_chunks[i] {
-            current_offset += chunk.len() as u64;
+        let start_offset = current_offset;
+        toc_entries.push(([0u8; 16], block_list_idx, orig_size, start_offset));
+        let n_blocks = if orig_size == 0 { 0 } else { n_blocks_for(orig_size) };
+        let mut reader: Box<dyn Read> = if fi == 0 {
+            Box::new(std::io::Cursor::new(manifest.as_slice()))
+        } else {
+            Box::new(fs::File::open(&files[fi - 1])?)
+        };
+        let mut raw = vec![0u8; block_size as usize];
+        for _ in 0..n_blocks {
+            let mut filled = 0usize;
+            while filled < raw.len() {
+                let n = reader.read(&mut raw[filled..])?;
+                if n == 0 { break; }
+                filled += n;
+            }
+            let rawb = &raw[..filled];
+            hasher.update(rawb);
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(rawb)?;
+            let comp = encoder.finish()?;
+            if comp.len() < rawb.len() {
+                all_block_sizes.push(comp.len() as u32);
+                out.write_all(&comp)?;
+                current_offset += comp.len() as u64;
+            } else {
+                all_block_sizes.push(0);
+                out.write_all(rawb)?;
+                current_offset += rawb.len() as u64;
+            }
         }
-        block_list_idx += n_blocks;
+        let mut md5 = [0u8; 16];
+        md5.copy_from_slice(&hasher.finalize());
+        toc_entries[fi].0 = md5;
+        block_list_idx += n_blocks as u32;
+
+        if let Some(cb) = &progress {
+            cb((fi as u32 * 100 / std::cmp::max(toc_entry_count as u32, 1)),
+               &format!("Packing {}/{}", fi + 1, toc_entry_count));
+        }
     }
 
-    let mut out = fs::File::create(output_path)?;
-
-    // Header
+    // Header + TOC + block table at the front, now that every offset is known.
+    out.seek(SeekFrom::Start(0))?;
     out.write_all(PSARC_MAGIC)?;
     out.write_all(&1u16.to_be_bytes())?;
     out.write_all(&4u16.to_be_bytes())?;
@@ -1569,7 +1691,6 @@ pub fn psarc_pack(input_dir: &Path, output_path: &Path, progress: Option<&dyn Fn
     out.write_all(&block_size.to_be_bytes())?;
     out.write_all(&0u32.to_be_bytes())?;
 
-    // TOC entries
     for (md5, bls, orig_size, start_offset) in &toc_entries {
         out.write_all(md5)?;
         out.write_all(&bls.to_be_bytes())?;
@@ -1579,7 +1700,6 @@ pub fn psarc_pack(input_dir: &Path, output_path: &Path, progress: Option<&dyn Fn
         out.write_all(&so_bytes[3..8])?;
     }
 
-    // Block size table
     for &bs in &all_block_sizes {
         if block_width == 2 {
             out.write_all(&(bs as u16).to_be_bytes())?;
@@ -1587,16 +1707,7 @@ pub fn psarc_pack(input_dir: &Path, output_path: &Path, progress: Option<&dyn Fn
             out.write_all(&bs.to_be_bytes())?;
         }
     }
-
-    // Data
-    for (fi, file_chunks) in compressed_chunks.iter().enumerate() {
-        for chunk in file_chunks {
-            out.write_all(chunk)?;
-        }
-        if let Some(cb) = &progress {
-            cb(50 + (fi as u32 * 50 / std::cmp::max(compressed_chunks.len() as u32, 1)), &format!("Writing {}/{}", fi + 1, compressed_chunks.len()));
-        }
-    }
+    out.flush()?;
 
     if let Some(cb) = &progress { cb(100, "Done"); }
     Ok(format!("Packed {} files to {}", files.len(), output_path.display()))
@@ -2044,8 +2155,9 @@ pub fn pkg_build_cid(folder: &Path, output_path: Option<&Path>, cid_override: Op
         report(packed, &files[*i].name);
     }
 
-    let run_item = |it: &PackItem| -> io::Result<()> {
-        let mut buf = vec![0u8; it.len];
+    let run_item = |it: &PackItem, buf: &mut [u8], enc: &mut [u8]| -> io::Result<()> {
+        let buf = &mut buf[..it.len];
+        buf[it.read_len..].fill(0);
         if it.read_len > 0 {
             let mut src = fs::File::open(&it.path)?;
             src.seek(SeekFrom::Start(it.in_off))?;
@@ -2053,21 +2165,25 @@ pub fn pkg_build_cid(folder: &Path, output_path: Option<&Path>, cid_override: Op
         }
         let mut c = stream_base.clone();
         pkg_advance_counter(&mut c, it.block);
-        let mut enc = vec![0u8; it.len];
-        sha1_ctr_xor(&mut c, &buf, &mut enc);
-        write_at_all(&out, &enc, it.out_off)
+        let enc = &mut enc[..it.len];
+        sha1_ctr_xor(&mut c, buf, enc);
+        write_at_all(&out, enc, it.out_off)
     };
 
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::atomic::AtomicBool::new(false);
     let first_err: std::sync::Mutex<Option<io::Error>> = std::sync::Mutex::new(None);
     let work_loop = |report_progress: bool, cb: Option<&dyn Fn(u32, &str)>| {
+        // Reused per worker; a package is thousands of 2 MiB slices and a
+        // fresh zeroed pair of buffers per slice was allocator churn.
+        let mut buf = vec![0u8; PACK_SLICE];
+        let mut enc = vec![0u8; PACK_SLICE];
         loop {
             if failed.load(std::sync::atomic::Ordering::Relaxed) { break; }
             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if i >= items.len() { break; }
             let it = &items[i];
-            match run_item(it) {
+            match run_item(it, &mut buf, &mut enc) {
                 Ok(()) => {
                     let packed = done_bytes.fetch_add(it.len as u64, std::sync::atomic::Ordering::Relaxed)
                         + it.len as u64;
@@ -6545,76 +6661,162 @@ pub fn ps3game_settings(root: &Path, edits: &[(u32, Option<bool>)],
 const PKG_FINALIZE_KEY: [u8; 16] = [0x2E,0x7B,0x71,0xD7,0xC9,0xC9,0xA1,0x4E,
                                     0xA3,0x22,0x1F,0x18,0x88,0x28,0xB8,0xF8];
 
+/// AES-128-CTR keystream that carries across chunks: the same byte stream as
+/// `aes128_ctr`, with the counter and partial block kept between calls.
+struct AesCtrStream {
+    cipher: Aes128,
+    ctr: [u8; 16],
+    ks: [u8; 16],
+    used: usize,
+}
+
+impl AesCtrStream {
+    fn new(key: &[u8; 16], iv: &[u8; 16]) -> Self {
+        Self { cipher: Aes128::new(key.into()), ctr: *iv, ks: [0u8; 16], used: 16 }
+    }
+    fn xor(&mut self, data: &mut [u8]) {
+        for b in data.iter_mut() {
+            if self.used == 16 {
+                let mut gb = aes::cipher::generic_array::GenericArray::from(self.ctr);
+                self.cipher.encrypt_block(&mut gb);
+                self.ks = gb.into();
+                for i in (0..16).rev() {
+                    self.ctr[i] = self.ctr[i].wrapping_add(1);
+                    if self.ctr[i] != 0 { break; }
+                }
+                self.used = 0;
+            }
+            *b ^= self.ks[self.used];
+            self.used += 1;
+        }
+    }
+}
+
+/// The package_finalize SHA1 keystream: a 0x40-byte block from the header's
+/// two 8-byte halves twice, zero fill, big-endian block counter at 0x38. One
+/// SHA1 per 16 bytes, the counter carried across chunks.
+struct Sha1Scrambler {
+    block: [u8; 0x40],
+    ctr: u64,
+}
+
+impl Sha1Scrambler {
+    fn xor(&mut self, data: &mut [u8]) {
+        let mut pos = 0usize;
+        while pos < data.len() {
+            self.block[0x38..0x40].copy_from_slice(&self.ctr.to_be_bytes());
+            let hash = Sha1::digest(&self.block[..]);
+            let n = 16.min(data.len() - pos);
+            for i in 0..n { data[pos + i] ^= hash[i]; }
+            pos += n;
+            self.ctr = self.ctr.wrapping_add(1);
+        }
+    }
+}
+
 pub fn pkg_finalize(path: &Path, progress: Option<&dyn Fn(u32, &str)>) -> io::Result<String> {
-    let mut d = fs::read(path)?;
-    if d.len() < 0x120 {
+    let mut f = fs::OpenOptions::new().read(true).write(true).open(path)?;
+    let total = f.metadata()?.len();
+    if total < 0x120 {
         return Err(io::Error::new(io::ErrorKind::InvalidData,
             "file is too small to be a PKG (need at least 0x120 bytes)"));
     }
-    if &d[0..4] != b"\x7FPKG" {
+    let mut hdr = [0u8; 0xC0];
+    f.read_exact(&mut hdr)?;
+    if &hdr[0..4] != b"\x7FPKG" {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "not a PKG (missing \\x7FPKG magic)"));
     }
-    if d[4] == 0x80 {
+    if hdr[4] == 0x80 {
         return Err(io::Error::new(io::ErrorKind::InvalidData,
             "package is already finalized (header byte 0x04 is 0x80)"));
     }
-    let data_off = u64::from_be_bytes(d[0x20..0x28].try_into().unwrap());
-    let data_len = u64::from_be_bytes(d[0x28..0x30].try_into().unwrap());
-    let total = d.len() as u64;
+    let data_off = u64::from_be_bytes(hdr[0x20..0x28].try_into().unwrap());
+    let data_len = u64::from_be_bytes(hdr[0x28..0x30].try_into().unwrap());
     if data_off < 0x80 || data_off > total || data_len > total - data_off
         || data_off + data_len + 0x60 > total {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
             "header data range {:#x}+{:#x} does not fit the file ({:#x} bytes)", data_off, data_len, total)));
     }
-    let off = data_off as usize;
-    let len = data_len as usize;
     if let Some(p) = progress { p(5, "scrambling payload"); }
 
-    // SHA1 keystream: 0x40-byte block built from header[0x60..0x68] twice,
-    // header[0x68..0x70] twice, zero fill, then a big-endian block counter.
-    let a: [u8; 8] = d[0x60..0x68].try_into().unwrap();
-    let b: [u8; 8] = d[0x68..0x70].try_into().unwrap();
+    // SHA1 keystream block: header[0x60..0x68] twice, header[0x68..0x70]
+    // twice, zero fill, then the big-endian block counter at 0x38.
+    let a: [u8; 8] = hdr[0x60..0x68].try_into().unwrap();
+    let b: [u8; 8] = hdr[0x68..0x70].try_into().unwrap();
     let mut block = [0u8; 0x40];
     block[0x00..0x08].copy_from_slice(&a);
     block[0x08..0x10].copy_from_slice(&a);
     block[0x10..0x18].copy_from_slice(&b);
     block[0x18..0x20].copy_from_slice(&b);
-
-    let mut ctr: u64 = 0;
-    let mut pos = 0usize;
-    while pos < len {
-        block[0x38..0x40].copy_from_slice(&ctr.to_be_bytes());
-        let hash = Sha1::digest(&block[..]);
-        let n = 16.min(len - pos);
-        for i in 0..n { d[off + pos + i] ^= hash[i]; }
-        pos += n;
-        ctr = ctr.wrapping_add(1);
-    }
-    if let Some(p) = progress { p(55, "encrypting payload"); }
+    let mut scram = Sha1Scrambler { block, ctr: 0 };
 
     // AES-128-CTR: retail PKG key, IV = header data RIV at 0x70 (128-bit BE counter).
     let mut riv = [0u8; 16];
-    riv.copy_from_slice(&d[0x70..0x80]);
-    aes128_ctr(&PKG_FINALIZE_KEY, &riv, &mut d[off..off + len]);
+    riv.copy_from_slice(&hdr[0x70..0x80]);
+    let mut aes = AesCtrStream::new(&PKG_FINALIZE_KEY, &riv);
+
+    // The finalized flag and the zeroed 0x60 trailer go down first, so the
+    // SHA1 pass reads every byte exactly as it will sit on disk.
+    f.seek(SeekFrom::Start(4))?;
+    f.write_all(&[0x80u8])?;
+    let t = data_off + data_len;
+    f.seek(SeekFrom::Start(t))?;
+    f.write_all(&[0u8; 0x60])?;
+
+    // Trailing SHA1 over everything ahead of the digest field (len-0x20),
+    // hashed in file order while the payload is rewritten in place.
+    let cut = total - 0x20;
+    let mut sha = Sha1::new();
+    let mut hbuf = vec![0u8; 64 * 1024];
+    let mut hpos = 0u64;
+    while hpos < data_off {
+        let want = std::cmp::min(hbuf.len() as u64, data_off - hpos) as usize;
+        f.seek(SeekFrom::Start(hpos))?;
+        f.read_exact(&mut hbuf[..want])?;
+        sha.update(&hbuf[..want]);
+        hpos += want as u64;
+    }
+
+    // Scramble + encrypt the payload in 4 MiB chunks in place. Both keystreams
+    // carry across chunk boundaries, so the bytes are identical to the old
+    // whole-file pass while memory stays at one chunk instead of the package.
+    const CHUNK: usize = 4 * 1024 * 1024;
+    let mut buf = vec![0u8; CHUNK];
+    let mut pos = 0u64;
+    while pos < data_len {
+        let want = std::cmp::min(CHUNK as u64, data_len - pos) as usize;
+        f.seek(SeekFrom::Start(data_off + pos))?;
+        f.read_exact(&mut buf[..want])?;
+        scram.xor(&mut buf[..want]);
+        aes.xor(&mut buf[..want]);
+        sha.update(&buf[..want]);
+        f.seek(SeekFrom::Start(data_off + pos))?;
+        f.write_all(&buf[..want])?;
+        pos += want as u64;
+    }
+    if let Some(p) = progress { p(80, "encrypting payload"); }
+    // Whatever sits between the payload and `cut` (the zeroed trailer, and any
+    // trailing bytes a writer left beyond it) is hashed from the file, since
+    // `cut` can fall inside the 0x60 trailer.
+    let mut rpos = t;
+    while rpos < cut {
+        let want = std::cmp::min(hbuf.len() as u64, cut - rpos) as usize;
+        f.seek(SeekFrom::Start(rpos))?;
+        f.read_exact(&mut hbuf[..want])?;
+        sha.update(&hbuf[..want]);
+        rpos += want as u64;
+    }
     if let Some(p) = progress { p(85, "signing"); }
-
-    d[4] = 0x80;
-    let t = off + len;
-    d[t..t + 0x60].fill(0);
-    // Trailing SHA1 over everything ahead of the digest field, written at
-    // len-0x20; the last 0x0C bytes stay zero.
-    let cut = d.len() - 0x20;
-    let digest = Sha1::digest(&d[..cut]);
-    d[cut..cut + 20].copy_from_slice(&digest);
-
-    fs::write(path, &d)?;
-    if let Some(p) = progress { p(100, "done"); }
+    let digest = sha.finalize();
+    f.seek(SeekFrom::Start(cut))?;
+    f.write_all(&digest)?;
 
     let mut hex = String::with_capacity(40);
     for x in digest.iter() { hex.push_str(&format!("{:02x}", x)); }
+    if let Some(p) = progress { p(100, "done"); }
     Ok(format!(
         "PKG finalized\n  file        : {}\n  size        : {} bytes\n  data range  : {:#x}..{:#x}\n  revision    : 0x8000 (finalized)\n  payload     : SHA1 stream + AES-128-CTR\n  trailer sig : {}\n",
-        path.display(), d.len(), data_off, data_off + data_len, hex))
+        path.display(), total, data_off, data_off + data_len, hex))
 }
 
 // â”€â”€ EDAT license creation (C00) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -7750,57 +7952,54 @@ struct IsoWalk {
 }
 
 fn iso_walk_dir(
-    data: &[u8], lba: u64, size: u64, depth: usize, path: &str, w: &mut IsoWalk, joliet: bool,
+    iso: &mut IsoReader, lba: u64, size: u64, depth: usize, path: &str, w: &mut IsoWalk, joliet: bool,
 ) {
     if depth > ISO_MAX_DIR_DEPTH { return; }
-    let start = match (lba as usize).checked_mul(ISO_SECTOR) { Some(s) => s, None => return };
-    if start >= data.len() { return; }
-    // The extent length is a directory record, so clamp it to the file.
-    let end = std::cmp::min(start.saturating_add(size as usize), data.len());
-    let dir = &data[start..end];
-    let mut pos = 0usize;
-    while pos < dir.len() {
-        let rec_len = dir[pos] as usize;
-        if rec_len == 0 {
-            // A zero length is padding to the next sector boundary.
-            let next = ((pos / ISO_SECTOR) + 1) * ISO_SECTOR;
-            if next >= dir.len() { break; }
-            pos = next;
-            continue;
-        }
-        if pos + rec_len > dir.len() { break; }
-        if w.files + w.dirs >= ISO_MAX_RECORDS { w.truncated = true; return; }
-        if let Some((name, lba, size, is_dir)) = iso_dir_entry(&dir[pos..pos + rec_len], joliet) {
-            let child = format!("{}/{}", path, name);
-            if is_dir {
-                w.dirs += 1;
-                w.deepest = w.deepest.max(depth + 1);
-                if w.sample.len() < 12 { w.sample.push(format!("{}/", child)); }
-                iso_walk_dir(data, lba, size, depth + 1, &child, w, joliet);
-            } else {
-                w.files += 1;
-                w.bytes = w.bytes.saturating_add(size);
-                if w.sample.len() < 12 { w.sample.push(child.clone()); }
+    let start = match lba.checked_mul(ISO_SECTOR as u64) { Some(s) => s, None => return };
+    if start >= iso.len { return; }
+    // The extent length is a directory record, so clamp it to the file. One
+    // sector at a time: a record never crosses a sector boundary.
+    let end = std::cmp::min(start.saturating_add(size), iso.len);
+    let mut pos = start;
+    while pos < end {
+        let chunk_len = std::cmp::min(ISO_SECTOR as u64, end - pos) as usize;
+        let sec = match iso.read_at(pos, chunk_len) { Ok(s) => s, Err(_) => return };
+        let mut off = 0usize;
+        while off < sec.len() {
+            let rec_len = sec[off] as usize;
+            if rec_len == 0 { break; } // a zero length pads to the next sector boundary
+            if off + rec_len > sec.len() { break; }
+            if w.files + w.dirs >= ISO_MAX_RECORDS { w.truncated = true; return; }
+            if let Some((name, lba, size, is_dir)) = iso_dir_entry(&sec[off..off + rec_len], joliet) {
+                let child = format!("{}/{}", path, name);
+                if is_dir {
+                    w.dirs += 1;
+                    w.deepest = w.deepest.max(depth + 1);
+                    if w.sample.len() < 12 { w.sample.push(format!("{}/", child)); }
+                    iso_walk_dir(iso, lba, size, depth + 1, &child, w, joliet);
+                } else {
+                    w.files += 1;
+                    w.bytes = w.bytes.saturating_add(size);
+                    if w.sample.len() < 12 { w.sample.push(child.clone()); }
+                }
             }
+            off += rec_len;
         }
-        pos += rec_len;
+        pos += ISO_SECTOR as u64;
     }
 }
 
 pub fn iso_inspect(iso_path: &Path) -> io::Result<String> {
-    let data = fs::read(iso_path)?;
-    if data.len() < 17 * ISO_SECTOR {
+    let mut iso = IsoReader::open(iso_path)?;
+    let file_len = iso.len;
+    if file_len < (17 * ISO_SECTOR) as u64 {
         return Err(io::Error::new(io::ErrorKind::InvalidData,
             "file is smaller than the ISO 9660 system area plus volume descriptors"));
     }
-    let sector = |n: u64| -> Option<&[u8]> {
-        let s = (n as usize).checked_mul(ISO_SECTOR)?;
-        data.get(s..s.checked_add(ISO_SECTOR)?)
-    };
 
     let mut out = format!("ISO: {}\n  size       : {} bytes ({:.2} MiB)\n  sectors    : {}\n",
-        iso_path.display(), data.len(), data.len() as f64 / (1024.0 * 1024.0),
-        data.len() / ISO_SECTOR);
+        iso_path.display(), file_len, file_len as f64 / (1024.0 * 1024.0),
+        file_len / ISO_SECTOR as u64);
 
     // Volume descriptor set: type at 0, "CD001" at 1..6, version at 6.
     let mut primary: Option<(String, u64, u64, u64)> = None; // id, space, root lba, root size
@@ -7808,7 +8007,7 @@ pub fn iso_inspect(iso_path: &Path) -> io::Result<String> {
     let mut joliet_root: Option<(u64, u64)> = None;
     let mut descriptor_kinds: Vec<String> = Vec::new();
     for s in 16..64u64 {
-        let d = match sector(s) { Some(d) => d, None => break };
+        let d = match iso.sector(s) { Some(d) => d, None => break };
         if &d[1..6] != b"CD001" { break; }
         match d[0] {
             0 => descriptor_kinds.push("boot record".to_string()),
@@ -7854,9 +8053,9 @@ pub fn iso_inspect(iso_path: &Path) -> io::Result<String> {
         Some((id, space, root_lba, root_size)) => {
             out.push_str(&format!("  volume id  : {}\n", if id.is_empty() { "(blank)" } else { &id }));
             out.push_str(&format!("  declared   : {} sectors ({} bytes)\n", space, space * ISO_SECTOR as u64));
-            if space * ISO_SECTOR as u64 != data.len() as u64 {
+            if space * ISO_SECTOR as u64 != file_len {
                 out.push_str(&format!("  NOTE       : the file is {} bytes, the header claims {}\n",
-                    data.len(), space * ISO_SECTOR as u64));
+                    file_len, space * ISO_SECTOR as u64));
             }
             if joliet { out.push_str("  joliet     : present (names taken from the Joliet tree)\n"); }
             out.push_str(&format!("  root dir   : sector {} ({} bytes)\n", root_lba, root_size));
@@ -7867,7 +8066,7 @@ pub fn iso_inspect(iso_path: &Path) -> io::Result<String> {
                 None => (root_lba, root_size, false),
             };
             let mut w = IsoWalk { files: 0, dirs: 0, bytes: 0, deepest: 0, truncated: false, sample: Vec::new() };
-            iso_walk_dir(&data, walk_lba, walk_size, 0, "", &mut w, walk_joliet);
+            iso_walk_dir(&mut iso, walk_lba, walk_size, 0, "", &mut w, walk_joliet);
             out.push_str(&format!("\n  tree       : {} files in {} folders, {} bytes\n",
                 w.files, w.dirs, w.bytes));
             out.push_str(&format!("  max depth  : {}\n", w.deepest));
@@ -7885,7 +8084,7 @@ pub fn iso_inspect(iso_path: &Path) -> io::Result<String> {
     // volume descriptor pointer at 256.
     let mut udf_desc: Vec<String> = Vec::new();
     for s in 16..32u64 {
-        let d = match sector(s) { Some(d) => d, None => break };
+        let d = match iso.sector(s) { Some(d) => d, None => break };
         let id = &d[1..6];
         if id == b"BEA01" || id == b"NSR02" || id == b"NSR03" || id == b"TEA01" {
             udf_desc.push(String::from_utf8_lossy(id).to_string());
@@ -7895,8 +8094,8 @@ pub fn iso_inspect(iso_path: &Path) -> io::Result<String> {
         if udf_desc.is_empty() { "none".to_string() } else { udf_desc.join(" ") }));
 
     let mut anchors = Vec::new();
-    for s in [256u64, (data.len() / ISO_SECTOR) as u64 - 1] {
-        if let Some(d) = sector(s) {
+    for s in [256u64, file_len / ISO_SECTOR as u64 - 1] {
+        if let Some(d) = iso.sector(s) {
             let tag = u16::from_le_bytes([d[0], d[1]]);
             if tag == UDF_TAG_AVDP {
                 anchors.push(format!("sector {}", s));
@@ -11618,6 +11817,77 @@ mod pkg_pack_tests {
         let e_back = fs::read(back.join("USRDIR/EBOOT.BIN")).unwrap();
         assert_eq!(&e_back[..eboot.len()], &eboot[..], "eboot payload");
         assert!(e_back[eboot.len()..].iter().all(|&b| b == 0), "pad is zero");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finalize_streams_and_refuses_a_second_pass() {
+        // pkg_finalize rewrites the payload in place in 4 MiB chunks; the
+        // header flag, zeroed trailer and trailing digest must land as before.
+        let cid = "UP0001-BLES80616_00-0000000000000001";
+        let root = std::env::temp_dir().join(format!("ps3aio_pkgfin_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("USRDIR")).unwrap();
+        sfo_write(&root.join("PARAM.SFO"), &[sfo_entry("CONTENT_ID", cid)]).unwrap();
+        // Larger than one 4 MiB chunk so the keystreams have to carry across.
+        let blob: Vec<u8> = (0..5_000_000u32).map(|i| (i * 31 + 7) as u8).collect();
+        fs::write(root.join("USRDIR/data.bin"), &blob).unwrap();
+        let out = root.join("out.pkg");
+        pkg_build(&root, Some(&out), None).expect("pack");
+        let before = fs::read(&out).unwrap();
+        pkg_finalize(&out, None).expect("finalize");
+        let after = fs::read(&out).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after[4], 0x80, "finalized flag");
+        assert_eq!(&after[..4], &before[..4]);
+        let cut = after.len() - 0x20;
+        assert!(after[cut + 20..].iter().all(|&b| b == 0), "last 0x0C stay zero");
+        assert_ne!(&after[0x140..0x200], &before[0x140..0x200], "payload rewritten");
+        let e = pkg_finalize(&out, None).unwrap_err();
+        assert!(e.to_string().contains("already finalized"), "{}", e);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn psarc_pack_and_extract_stream_round_trip() {
+        let root = std::env::temp_dir().join(format!("ps3aio_psarc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src/sub")).unwrap();
+        let big: Vec<u8> = (0..300_000u32).map(|i| (i * 17 + 3) as u8).collect();
+        fs::write(root.join("src/big.bin"), &big).unwrap();
+        fs::write(root.join("src/sub/text.txt"), b"psarc streaming test\n".repeat(200)).unwrap();
+        fs::write(root.join("src/empty.bin"), b"").unwrap();
+        let arc = root.join("out.psarc");
+        psarc_pack(&root.join("src"), &arc, None).expect("pack");
+        let list = psarc_list(&arc).expect("list");
+        assert!(list.contains("big.bin"), "{}", list);
+        let ex = root.join("ex");
+        let files = psarc_extract(&arc, Some(&ex), None).expect("extract");
+        // Zero-byte members are skipped on extract (orig_size 0), as before.
+        assert_eq!(files.len(), 2, "{:?}", files);
+        assert_eq!(fs::read(ex.join("big.bin")).unwrap(), big);
+        assert_eq!(fs::read(ex.join("sub/text.txt")).unwrap(), b"psarc streaming test\n".repeat(200));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn contentid_patches_the_header_in_place() {
+        let cid = "UP0001-BLES80616_00-0000000000000002";
+        let root = std::env::temp_dir().join(format!("ps3aio_pkgcid_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("USRDIR")).unwrap();
+        sfo_write(&root.join("PARAM.SFO"), &[sfo_entry("CONTENT_ID", cid)]).unwrap();
+        fs::write(root.join("USRDIR/a.bin"), vec![1u8; 1000]).unwrap();
+        let out = root.join("out.pkg");
+        pkg_build(&root, Some(&out), None).expect("pack");
+        let before = fs::read(&out).unwrap();
+        pkg_contentid(&out, Some("UP0001-BLES99999_00-2222222222222222")).expect("patch");
+        let after = fs::read(&out).unwrap();
+        assert_eq!(before.len(), after.len());
+        assert_eq!(&after[0x30..0x54], &b"UP0001-BLES99999_00-2222222222222222"[..]);
+        assert_eq!(&before[..0x30], &after[..0x30]);
+        assert_eq!(&before[0x54..], &after[0x54..], "nothing past the field changes");
+        assert!(pkg_contentid(&out, None).unwrap().contains("UP0001-BLES99999_00"));
         let _ = fs::remove_dir_all(&root);
     }
 }
