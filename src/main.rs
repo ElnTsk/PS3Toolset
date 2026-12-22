@@ -233,6 +233,33 @@ fn lang_save(ix: usize) {
     }
 }
 
+/// Where Continue saves the console identity: `%APPDATA%\PS3AIO\identity.txt`,
+/// beside theme.txt and language.txt, so an update or a fresh exe keeps it.
+fn identity_file() -> Option<PathBuf> {
+    assoc::roaming().map(|d| d.join(identity::FILE_NAME))
+}
+
+/// Whether the launch prompt should be up. Asked once: with no saved identity
+/// it shows; once Continue has written one it stays away. A prompt capture
+/// (PS3KEYSHOT_OUT) still forces the screen it is capturing.
+fn identity_prompt_wanted(base: bool, force: bool, has_saved: bool) -> bool {
+    base && (force || !has_saved)
+}
+
+/// The prompt form pre-filled from a saved identity, so reopening the prompt
+/// from Settings shows what is stored instead of a blank card.
+fn identity_form_for(saved: &Option<identity::Identity>) -> identity::Form {
+    match saved {
+        Some(id) => identity::Form {
+            eid: id.eid.hex.clone(),
+            psn: id.psn.clone(),
+            key_file: Some(identity::FILE_NAME.to_string()),
+            key_error: None,
+        },
+        None => identity::Form::default(),
+    }
+}
+
 /// Display name of a theme in the current interface language.
 fn theme_label(ix: usize) -> &'static str {
     match ix {
@@ -3353,14 +3380,14 @@ struct App {
     /// When the feed was last polled. The pinger re-checks every 10 minutes so a
     /// freshly published build is picked up without a restart.
     last_check: std::time::Instant,
-    /// The EID root key and PSN id for this session. Asked for on launch by the
-    /// identity prompt and never written anywhere - see `identity` for why.
+    /// The EID root key and PSN id for this session, loaded at launch from
+    /// %APPDATA%\PS3AIO\identity.txt when Continue saved one on an earlier run.
     identity: Option<identity::Identity>,
     /// Text the prompt is holding. Kept on `App` rather than inside the prompt
     /// so closing and reopening it does not wipe a half-typed key.
     identity_form: identity::Form,
-    /// The prompt is up. Starts true on a normal launch, and reopens from the
-    /// sidebar footer when a reader wants to correct a key.
+    /// The prompt is up. Starts true on a first launch with nothing saved, and
+    /// reopens from Settings -> General when a reader wants to correct a key.
     identity_prompt: bool,
     /// Last thing the File types page did, one line, so a register or remove
     /// that failed is visible instead of silent.
@@ -3538,6 +3565,11 @@ impl App {
             .and_then(|c| cats.iter().position(|x| *x == c.as_str()))
             .unwrap_or(0);
 
+        // The identity Continue saved on an earlier run. A missing, unreadable
+        // or malformed file reads as None and the prompt asks again.
+        let saved_identity = identity_file().and_then(|p| identity::load_from(&p));
+        let force_prompt = key_shot.is_some();
+
         let mut app = Self {
             tools,
             hex_icon,
@@ -3597,19 +3629,24 @@ impl App {
             shot,
             shot_frames: 0,
             last_check: std::time::Instant::now(),
-            identity: None,
-            identity_form: identity::Form::default(),
-            // On every launch, because the key is per-console and this build
-            // never writes it down - there is nothing to remember it from. The
-            // screenshot harness and any environment-driven run skip it (a
-            // capture of the prompt tells you nothing about the page being
-            // captured), and PS3NOKEYS=1 skips it outright.
+            identity: saved_identity.clone(),
+            identity_form: identity_form_for(&saved_identity),
+            // Once, not every launch: with an identity saved by Continue the
+            // prompt stays away and the session starts on it. With nothing
+            // saved (first run, or after Delete data) it asks. The screenshot
+            // harness and any environment-driven run skip it (a capture of the
+            // prompt tells you nothing about the page being captured), and
+            // PS3NOKEYS=1 skips it outright; a prompt capture still forces it.
             //
             // PS3DROPKEY points the prompt at a key file, which is then loaded
             // on the first frame exactly as a drop would load it. The drag
             // itself is OS input and cannot be scripted, so this is the harness
             // path for proving that a dropped file checks and passes.
-            identity_prompt,
+            identity_prompt: identity_prompt_wanted(
+                identity_prompt,
+                force_prompt,
+                saved_identity.is_some(),
+            ),
             filetypes_note: None,
             focus: opened_a_file && std::env::var("PS3FOCUS_OFF").is_err(),
             focus_title: false,
@@ -4009,7 +4046,7 @@ impl App {
         let muted = egui::Color32::from_rgb(100, 116, 139);
         ui.add_space(4.0);
         for line in [
-            "Updated to Rust by <ElonTusk>".to_string(),
+            "Updated to Rust by </ElonTusk>".to_string(),
             lang::tr(lang::TOOLS_LOADED).replacen("{}", &self.tools.len().to_string(), 1),
             if update::TEST_BUILD {
                 format!("{} {} (TEST)", lang::tr(lang::BUILD), update::release_label())
@@ -4038,9 +4075,10 @@ impl App {
         self.data_files_ui(ui);
     }
 
-    /// The update status line, drawn at the top of the sidebar: checks are
-    /// automatic (the launch gate plus the 10-minute pinger), so a current
-    /// build just reads "Up to date" where anyone sees it without opening
+    /// The update status line, drawn at the foot of the sidebar just above the
+    /// rule: checks are automatic (the launch gate plus the 10-minute pinger),
+    /// so a current
+    /// build just reads "Up to date" in green where anyone sees it without opening
     /// Settings. Outdated installs start the updater on click; Unreachable
     /// re-polls now rather than waiting for the next ping. Nothing is drawn
     /// when checks are off (test build, headless, no-update-check runs).
@@ -4151,8 +4189,9 @@ impl App {
         });
     }
 
-    /// Settings -> General -> Console keys: the session identity the
-    /// Liberator runs as.
+    /// Settings -> General -> Console keys: the console identity the Liberator
+    /// runs as. Continue in the prompt saves it; Delete data wipes the saved
+    /// file and the session copy together.
     fn settings_keys_ui(&mut self, ui: &mut egui::Ui) {
         let muted = egui::Color32::from_rgb(100, 116, 139);
         let good = egui::Color32::from_rgb(134, 239, 172);
@@ -4174,12 +4213,33 @@ impl App {
                 .size(11.0),
         );
         ui.add_space(6.0);
-        if ui
-            .add(egui::Button::new(egui::RichText::new(lang::tr(lang::SET_KEYS)).size(12.0)))
-            .clicked()
-        {
-            self.identity_prompt = true;
-        }
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::Button::new(egui::RichText::new(lang::tr(lang::SET_KEYS)).size(12.0)))
+                .clicked()
+            {
+                self.identity_prompt = true;
+            }
+            if self.identity.is_some()
+                && ui
+                    .add(egui::Button::new(
+                        egui::RichText::new(lang::tr(lang::DELETE_DATA)).size(12.0),
+                    ))
+                    .clicked()
+            {
+                // Wipe the saved identity and the session copy together: the
+                // file, the loaded value, the prompt's form, and any open tool
+                // that was handed the identity.
+                if let Some(p) = identity_file() {
+                    let _ = std::fs::remove_file(&p);
+                }
+                self.identity = None;
+                self.identity_form = identity::Form::default();
+                if let Some(r) = self.open_runner.as_mut() {
+                    r.identity = None;
+                }
+            }
+        });
     }
 
     /// Settings as a full page (same shape as What's New): heading, the three
@@ -4654,7 +4714,9 @@ impl App {
     }
 
     /// The console identity prompt: the EID root key and the PSN id, asked for
-    /// once per launch.
+    /// once. Continue saves both to %APPDATA%\PS3AIO\identity.txt, so later
+    /// launches load them and skip this screen; Delete data in Settings,
+    /// General removes them and the prompt comes back.
     ///
     /// Drawn in place of the whole window, like the update gate and for the same
     /// reason - a modal over working controls invites clicking the controls. The
@@ -4713,7 +4775,7 @@ impl App {
                     );
                     ui.label(
                         egui::RichText::new(
-                            "Checked for format only. Nothing is sent anywhere and nothing is written to disk.",
+                            "Checked for format only. Nothing is sent anywhere. Continue saves it on this PC so this prompt asks only once.",
                         )
                         .size(11.0)
                         .color(egui::Color32::from_rgb(100, 116, 139)),
@@ -5087,6 +5149,14 @@ impl App {
         if done {
             match self.identity_form.commit() {
                 Ok(id) => {
+                    // Continue is the one moment the identity is written down.
+                    // A failed write leaves the session working; the prompt
+                    // simply asks again on the next launch.
+                    if let Some(p) = identity_file() {
+                        if let Err(e) = identity::save_to(&p, &id) {
+                            eprintln!("identity: could not save {}: {}", p.display(), e);
+                        }
+                    }
                     // A runner already on screen belongs to the window, not to
                     // the prompt, so it has to be told about a corrected key -
                     // otherwise the reader fixes the key and the open panel
@@ -5351,9 +5421,6 @@ impl eframe::App for App {
             .frame(egui::Frame::NONE.fill(bg()).inner_margin(12.0))
             .show(ctx, |ui| {
                 ui.add_space(6.0);
-                // Update status above the title, where it is seen on launch.
-                self.update_status_ui(ui, ctx);
-                ui.add_space(6.0);
                 ui.heading(egui::RichText::new("PS3 All-in-One").color(egui::Color32::from_rgb(241, 245, 249)).size(22.0));
                 ui.label(egui::RichText::new(format!("Toolset {}", update::release_label())).color(egui::Color32::from_rgb(148, 163, 184)).size(12.0));
                 ui.add_space(10.0);
@@ -5410,6 +5477,10 @@ impl eframe::App for App {
                     .show_separator_line(false)
                     .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 0, right: 0, top: 0, bottom: 8 }))
                     .show_inside(ui, |ui| {
+                        // Update status at the foot of the sidebar, just above
+                        // the rule: the launch check's answer sits over
+                        // Settings, green when current.
+                        self.update_status_ui(ui, ctx);
                         // Full-bleed rule: drawn across the whole sidebar
                         // (content margin 12 px each side taken back) so it
                         // meets the panel edges instead of stopping short.
@@ -5417,7 +5488,7 @@ impl eframe::App for App {
                         let stroke_col = ui.visuals().widgets.noninteractive.bg_stroke.color;
                         ui.painter().hline(
                             (content.left() - 12.0)..=(content.right() + 12.0),
-                            content.top() + 6.0,
+                            ui.cursor().top() + 6.0,
                             egui::Stroke::new(1.0, stroke_col),
                         );
                         ui.add_space(12.0);
@@ -5461,7 +5532,7 @@ impl eframe::App for App {
                         }
                         ui.add_space(6.0);
                         ui.label(
-                            egui::RichText::new("Updated to Rust by <ElonTusk>")
+                            egui::RichText::new("Updated to Rust by </ElonTusk>")
                                 .color(egui::Color32::from_rgb(100, 116, 139))
                                 .size(10.0),
                         );
@@ -10879,6 +10950,38 @@ mod drop_tests {
         assert!(!identity_required("pkg_build"));
         assert!(!identity_required("eboot_decrypt"));
         assert!(!identity_required("iso_build"));
+    }
+
+    #[test]
+    fn a_saved_identity_skips_the_launch_prompt() {
+        // First run: nothing saved, the prompt asks.
+        assert!(identity_prompt_wanted(true, false, false));
+        // Continue saved it: the next launch goes straight in.
+        assert!(!identity_prompt_wanted(true, false, true));
+        // A prompt capture still forces the screen it is capturing.
+        assert!(identity_prompt_wanted(true, true, true));
+        // A run that had no prompt to begin with stays without one.
+        assert!(!identity_prompt_wanted(false, false, false));
+        assert!(!identity_prompt_wanted(false, false, true));
+    }
+
+    #[test]
+    fn reopening_the_prompt_shows_the_saved_identity() {
+        let id = identity::Identity {
+            eid: identity::check_eid_root_key(
+                "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            )
+            .expect("key"),
+            psn: "0123456789ABCDEF".into(),
+        };
+        let form = identity_form_for(&Some(id.clone()));
+        assert!(form.ready(), "the pre-filled form passes as it stands");
+        assert_eq!(form.commit().unwrap(), id);
+        assert_eq!(form.key_file.as_deref(), Some("identity.txt"));
+
+        let blank = identity_form_for(&None);
+        assert!(!blank.ready());
+        assert!(blank.eid.is_empty() && blank.psn.is_empty());
     }
 
     #[test]

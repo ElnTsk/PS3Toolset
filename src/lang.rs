@@ -81,8 +81,9 @@ pub const MAGENTA: Key = 66;
 pub const BRONZE: Key = 67;
 pub const INDIGO: Key = 68;
 pub const AMOLED: Key = 69;
+pub const DELETE_DATA: Key = 70;
 
-pub const KEY_COUNT: usize = 70;
+pub const KEY_COUNT: usize = 71;
 
 pub struct Lang {
     pub code: &'static str,
@@ -127,7 +128,7 @@ pub const LANGS: &[Lang] = &[
             "File types",
             "The two files you can edit",
             "EID root key and PSN ID not set",
-            "The PS3 Liberator runs as your console. The EID root key and PSN ID are kept for this session only.",
+            "The PS3 Liberator runs as your console. The EID root key and PSN ID are saved on this PC and loaded at launch - Delete data removes them.",
             "Set root key and PSN ID...",
             "Applies immediately. Tool names, panel controls and tool output stay in English.",
             "Blue",
@@ -185,6 +186,7 @@ pub const LANGS: &[Lang] = &[
             "Bronze",
             "Indigo",
             "AMOLED",
+            "Delete data",
         ],
     },
     Lang {
@@ -203,7 +205,7 @@ pub const LANGS: &[Lang] = &[
             "Tipos de archivo",
             "Los dos archivos que puedes editar",
             "Clave raíz EID e ID de PSN sin configurar",
-            "PS3 Liberator se ejecuta como tu consola. La clave raíz EID y el id PSN solo se guardan durante esta sesión.",
+            "PS3 Liberator se ejecuta como tu consola. La clave raíz EID y el id PSN se guardan en este PC y se cargan al iniciar - Eliminar datos los borra.",
             "Configurar clave raíz e ID de PSN...",
             "Se aplica al instante. Los nombres de las herramientas, los controles de los paneles y la salida siguen en inglés.",
             "Azul",
@@ -261,6 +263,7 @@ pub const LANGS: &[Lang] = &[
             "Bronce",
             "Índigo",
             "AMOLED",
+            "Eliminar datos",
         ],
     },
     Lang {
@@ -279,7 +282,7 @@ pub const LANGS: &[Lang] = &[
             "Tipos de archivo",
             "Los dos archivos que puedes editar",
             "Clave raíz EID e ID de PSN sin configurar",
-            "PS3 Liberator corre como tu consola. La clave raíz EID y el id PSN solo se guardan durante esta sesión.",
+            "PS3 Liberator corre como tu consola. La clave raíz EID y el id PSN se guardan en esta PC y se cargan al iniciar - Eliminar datos los borra.",
             "Configurar clave raíz e ID de PSN...",
             "Se aplica al instante. Los nombres de las herramientas, los controles de los paneles y la salida siguen en inglés.",
             "Azul",
@@ -337,6 +340,7 @@ pub const LANGS: &[Lang] = &[
             "Bronce",
             "Índigo",
             "AMOLED",
+            "Eliminar datos",
         ],
     },
     Lang {
@@ -355,7 +359,7 @@ pub const LANGS: &[Lang] = &[
             "Tipos de arquivo",
             "Os dois arquivos que você pode editar",
             "Chave raiz EID e ID PSN não definidas",
-            "O PS3 Liberator roda como o seu console. A chave raiz EID e o id PSN ficam só nesta sessão.",
+            "O PS3 Liberator roda como o seu console. A chave raiz EID e o id PSN são salvos neste PC e carregados ao iniciar - Excluir dados remove tudo.",
             "Definir chave raiz e ID PSN...",
             "Aplica na hora. Nomes de ferramentas, controles dos painéis e saída continuam em inglês.",
             "Azul",
@@ -413,6 +417,7 @@ pub const LANGS: &[Lang] = &[
             "Bronze",
             "Índigo",
             "AMOLED",
+            "Excluir dados",
         ],
     },
     Lang {
@@ -431,7 +436,7 @@ pub const LANGS: &[Lang] = &[
             "Tipos de ficheiro",
             "Os dois ficheiros que pode editar",
             "Chave raiz EID e ID PSN não definidos",
-            "O PS3 Liberator corre como a sua consola. A chave raiz EID e o id PSN ficam apenas nesta sessão.",
+            "O PS3 Liberator corre como a sua consola. A chave raiz EID e o id PSN são guardados neste PC e carregados ao arrancar - Eliminar dados remove-os.",
             "Definir chave raiz e ID PSN...",
             "Aplica-se de imediato. Nomes de ferramentas, controlos dos painéis e saída continuam em inglês.",
             "Azul",
@@ -489,6 +494,7 @@ pub const LANGS: &[Lang] = &[
             "Bronze",
             "Índigo",
             "AMOLED",
+            "Eliminar dados",
         ],
     },
     Lang {
@@ -507,7 +513,7 @@ pub const LANGS: &[Lang] = &[
             "Bestandstypen",
             "De twee bestanden die u kunt bewerken",
             "EID-hoofdsleutel en PSN-ID niet ingesteld",
-            "De PS3 Liberator draait als uw console. De EID-hoofdsleutel en PSN-id worden alleen in deze sessie bewaard.",
+            "De PS3 Liberator draait als uw console. De EID-hoofdsleutel en PSN-id worden op deze pc opgeslagen en bij het starten geladen - Gegevens verwijderen wist ze.",
             "Hoofdsleutel en PSN-ID instellen...",
             "Geldt direct. Toolnamen, paneelbediening en tooluitvoer blijven in het Engels.",
             "Blauw",
@@ -565,6 +571,7 @@ pub const LANGS: &[Lang] = &[
             "Brons",
             "Indigo",
             "AMOLED",
+            "Gegevens verwijderen",
         ],
     },
     Lang {
@@ -583,7 +590,7 @@ pub const LANGS: &[Lang] = &[
             "Filtyper",
             "De to filene du kan redigere",
             "EID-rotnøkkel og PSN-ID ikke satt",
-            "PS3 Liberator kjører som konsollen din. EID-rotnøkkelen og PSN-id-en lagres bare i denne økten.",
+            "PS3 Liberator kjører som konsollen din. EID-rotnøkkelen og PSN-id-en lagres på denne PC-en og lastes ved oppstart - Slett data fjerner dem.",
             "Sett rotnøkkel og PSN-ID...",
             "Gjelder med en gang. Verktøynavn, panelkontroller og utdata forblir på engelsk.",
             "Blå",
@@ -641,6 +648,7 @@ pub const LANGS: &[Lang] = &[
             "Bronse",
             "Indigo",
             "AMOLED",
+            "Slett data",
         ],
     },
     Lang {
@@ -659,7 +667,7 @@ pub const LANGS: &[Lang] = &[
             "Filtyper",
             "De två filer du kan redigera",
             "EID-rotnyckel och PSN-ID ej inställda",
-            "PS3 Liberator körs som din konsol. EID-rotnyckeln och PSN-id:t sparas bara under den här sessionen.",
+            "PS3 Liberator körs som din konsol. EID-rotnyckeln och PSN-id:t sparas på den här datorn och läses in vid start - Radera data tar bort dem.",
             "Ställ in rotnyckel och PSN-ID...",
             "Gäller direkt. Verktygsnamn, panelkontroller och utdata förblir på engelska.",
             "Blå",
@@ -717,6 +725,7 @@ pub const LANGS: &[Lang] = &[
             "Brons",
             "Indigo",
             "AMOLED",
+            "Radera data",
         ],
     },
     Lang {
@@ -735,7 +744,7 @@ pub const LANGS: &[Lang] = &[
             "Filtyper",
             "De to filer, du kan redigere",
             "EID-rodnøgle og PSN-ID ikke sat",
-            "PS3 Liberator kører som din konsol. EID-rodnøglen og PSN-id'et gemmes kun i denne session.",
+            "PS3 Liberator kører som din konsol. EID-rodnøglen og PSN-id'et gemmes på denne pc og indlæses ved start - Slet data fjerner dem.",
             "Sæt rodnøgle og PSN-ID...",
             "Virker straks. Værktøjsnavne, panelknapper og output forbliver på engelsk.",
             "Blå",
@@ -793,6 +802,7 @@ pub const LANGS: &[Lang] = &[
             "Bronze",
             "Indigo",
             "AMOLED",
+            "Slet data",
         ],
     },
     Lang {
@@ -811,7 +821,7 @@ pub const LANGS: &[Lang] = &[
             "文件类型",
             "可以编辑的两个文件",
             "未设置 EID 根密钥和 PSN ID",
-            "PS3 Liberator 以你的主机身份运行。EID 根密钥和 PSN ID 仅在本次会话中保留。",
+            "PS3 Liberator 以你的主机身份运行。EID 根密钥和 PSN ID 会保存在本机并在启动时载入 - 「删除数据」会将其清除。",
             "设置根密钥和 PSN ID...",
             "立即生效。工具名称、面板控件和工具输出仍为英文。",
             "蓝色",
@@ -869,6 +879,7 @@ pub const LANGS: &[Lang] = &[
             "青铜",
             "靛蓝",
             "AMOLED",
+            "删除数据",
         ],
     },
     Lang {
@@ -887,7 +898,7 @@ pub const LANGS: &[Lang] = &[
             "ファイルの種類",
             "編集できる 2 つのファイル",
             "EID ルートキーと PSN ID が未設定",
-            "PS3 Liberator はお使いのコンソールとして実行されます。EID ルートキーと PSN ID はこのセッション中のみ保持されます。",
+            "PS3 Liberator はお使いのコンソールとして実行されます。EID ルートキーと PSN ID はこの PC に保存され起動時に読み込まれます - 「データを削除」で消去できます。",
             "ルートキーと PSN ID を設定...",
             "すぐに適用されます。ツール名、パネルの操作、ツールの出力は英語のままです。",
             "青",
@@ -945,6 +956,7 @@ pub const LANGS: &[Lang] = &[
             "ブロンズ",
             "インディゴ",
             "AMOLED",
+            "データを削除",
         ],
     },
     Lang {
@@ -963,7 +975,7 @@ pub const LANGS: &[Lang] = &[
             "파일 형식",
             "편집할 수 있는 두 파일",
             "EID 루트 키와 PSN ID가 설정되지 않음",
-            "PS3 Liberator는 콘솔로 실행됩니다. EID 루트 키와 PSN ID는 이 세션 동안만 유지됩니다.",
+            "PS3 Liberator는 콘솔로 실행됩니다. EID 루트 키와 PSN ID는 이 PC에 저장되어 시작 시 불러옵니다 - '데이터 삭제'로 지울 수 있습니다.",
             "루트 키와 PSN ID 설정...",
             "즉시 적용됩니다. 도구 이름, 패널 컨트롤, 도구 출력은 영어로 유지됩니다.",
             "파랑",
@@ -1021,6 +1033,7 @@ pub const LANGS: &[Lang] = &[
             "브론즈",
             "인디고",
             "AMOLED",
+            "데이터 삭제",
         ],
     },
 ];

@@ -11,8 +11,15 @@
 //! when they are skipping a field. Everything past that passes, because the
 //! alternative is a gate that rejects real keys.
 //!
-//! Nothing here touches the disk. A key written to a config file is a key in
-//! somebody's backup, in their cloud sync, and in their next support screenshot.
+//! Both values are remembered on disk once the prompt's Continue is clicked:
+//! `%APPDATA%\PS3AIO\identity.txt`, beside the theme and language files, so an
+//! update or a fresh exe keeps them and the prompt asks only once. Delete data
+//! in Settings, General removes the file and the session copy together.
+//!
+//! Nothing here writes on its own - `save_to` only runs when the caller says
+//! so (Continue in the prompt). `decode` re-checks on every load, so a
+//! hand-edited or truncated file is treated as absent and the prompt asks
+//! again rather than handing a malformed key to a tool.
 
 /// The EID root key, checked and normalised.
 ///
@@ -379,6 +386,51 @@ impl Identity {
     }
 }
 
+/// File name under `%APPDATA%\PS3AIO\` that remembers the identity.
+pub const FILE_NAME: &str = "identity.txt";
+
+/// The text saved to disk: two `key=value` lines, the key in its normalised
+/// hex so a reload goes through the same checkers the prompt uses.
+pub fn encode(id: &Identity) -> String {
+    format!("eid={}\npsn={}\n", id.eid.hex, id.psn)
+}
+
+/// Parse text written by [`encode`] (or typed by hand in the same shape).
+/// Both values go through `check_eid_root_key` / `check_psn_id`, so a
+/// hand-edited file cannot smuggle a malformed key past the gate - it reads as
+/// absent and the prompt asks again.
+pub fn decode(text: &str) -> Option<Identity> {
+    let mut eid = None;
+    let mut psn = None;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        match k.trim() {
+            "eid" => eid = Some(v.trim()),
+            "psn" => psn = Some(v.trim()),
+            _ => {}
+        }
+    }
+    let eid = check_eid_root_key(eid?).ok()?;
+    let psn = check_psn_id(psn?).ok()?;
+    Some(Identity { eid, psn })
+}
+
+/// Write the identity to `path`, creating its folder if needed.
+pub fn save_to(path: &std::path::Path, id: &Identity) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    std::fs::write(path, encode(id))
+}
+
+/// Read the identity back. A missing, unreadable or malformed file is `None`:
+/// the launch prompt then asks again, which is the same state as a first run.
+pub fn load_from(path: &std::path::Path) -> Option<Identity> {
+    decode(&std::fs::read_to_string(path).ok()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,5 +632,64 @@ mod tests {
         let raw: Vec<u8> = (0u8..48).map(|b| b.wrapping_mul(3).wrapping_add(9)).collect();
         f.load_key_bytes("eid_root_key.bin", &raw).expect("load");
         assert!(f.key_error.is_none());
+    }
+
+    fn sample_identity() -> Identity {
+        Identity {
+            eid: check_eid_root_key(KEY32).unwrap(),
+            psn: "0123456789ABCDEF".into(),
+        }
+    }
+
+    #[test]
+    fn an_identity_round_trips_through_its_text_form() {
+        let id = sample_identity();
+        let text = encode(&id);
+        assert!(text.contains("eid="), "{text}");
+        assert!(text.contains("psn=0123456789ABCDEF"), "{text}");
+        assert_eq!(decode(&text), Some(id));
+    }
+
+    #[test]
+    fn identity_text_tolerates_crlf_and_spaces() {
+        let id = sample_identity();
+        let messy = encode(&id).replace('\n', "\r\n").replace("eid=", "eid = ");
+        assert_eq!(decode(&messy), Some(id));
+    }
+
+    #[test]
+    fn a_tampered_identity_file_is_refused() {
+        // A hand edit that breaks either checker must read as absent, not as a
+        // pass - the load path is the same gate the prompt uses.
+        let id = sample_identity();
+        let good = encode(&id);
+        for bad in [
+            good.replace(KEY32, "zz"),
+            good.replace(KEY32, &KEY32[..60]),
+            good.replace("psn=0123456789ABCDEF", "psn=1234"),
+            good.replace("psn=0123456789ABCDEF", "psn=0000000000000000"),
+            "eid=00\n".to_string(),
+            "".to_string(),
+            "just some words".to_string(),
+        ] {
+            assert!(decode(&bad).is_none(), "accepted: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn save_and_load_round_trip_on_disk() {
+        let p = std::env::temp_dir()
+            .join(format!("ps3aio_identity_roundtrip_{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        assert!(load_from(&p).is_none(), "a missing file is absent");
+
+        let id = sample_identity();
+        save_to(&p, &id).expect("save");
+        assert_eq!(load_from(&p), Some(id));
+
+        std::fs::write(&p, "eid=nope\npsn=nope\n").expect("tamper");
+        assert!(load_from(&p).is_none(), "a corrupt file is absent");
+        let _ = std::fs::remove_file(&p);
+        assert!(load_from(&p).is_none(), "deleting the file forgets it");
     }
 }
