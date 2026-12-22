@@ -26,6 +26,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/self.ico");
     println!("cargo:rerun-if-changed=assets/eboot.ico");
     println!("cargo:rerun-if-changed=assets/sfb.ico");
+    println!("cargo:rerun-if-changed=assets/sfm.ico");
     println!("cargo:rerun-if-changed=assets/elf.ico");
     println!("cargo:rerun-if-changed=assets/sfo.ico");
     for name in [
@@ -54,13 +55,13 @@ fn main() {
     // Forward slashes because windres treats a lone backslash as an escape.
     let ico_path = ico.display().to_string().replace('\\', "/");
     // 1 = the toolset's own icon (unchanged app logo; Explorer, taskbar).
-    // 2..18 = file-type badges; assoc.rs points each ProgID's DefaultIcon at
+    // 2..19 = file-type badges; assoc.rs points each ProgID's DefaultIcon at
     // `<exe>,-N` (a negative index selects the resource by ID, not position).
     // 2 .pkg, 3 .self, 4 .bin, 5 .sfb, 6 .elf, 7 .sfo, 8 .ps3aio,
     // 9 .ps3savepatch, 10 .psarc, 11 .pup, 12 .rap, 13 .rif, 14 .sdat,
-    // 15 .edat, 16 .pfd, 17 .iso, 18 .sprx.
+    // 15 .edat, 16 .pfd, 17 .iso, 18 .sprx, 19 .sfm.
     let mut rc_body = format!("1 ICON \"{}\"\n", ico_path);
-    let badges: [(u32, &str, &str); 17] = [
+    let badges: [(u32, &str, &str); 18] = [
         (2, "pkg.ico", ".pkg"),
         (3, "self.ico", ".self"),
         (4, "eboot.ico", ".bin"),
@@ -78,6 +79,7 @@ fn main() {
         (16, "pfd.ico", ".pfd"),
         (17, "iso.ico", ".iso"),
         (18, "sprx.ico", ".sprx"),
+        (19, "sfm.ico", ".sfm"),
     ];
     for (id, name, ext) in badges {
         let extra = manifest.join("assets").join(name);

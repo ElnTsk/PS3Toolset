@@ -185,56 +185,76 @@ fn border_light() -> egui::Color32 {
     mix_rgb(egui::Color32::from_rgb(255, 255, 255), border(), 0.22)
 }
 
-fn theme_file() -> Option<PathBuf> {
-    assoc::roaming().map(|d| d.join("theme.txt"))
-}
-
+/// The theme choice lives in `HKCU\Software\PS3AIO` under the value `theme`,
+/// not a txt file. A `theme.txt` from an older build is imported once and the
+/// file removed.
 fn theme_load() -> usize {
-    let Some(p) = theme_file() else { return 0; };
-    match std::fs::read_to_string(&p) {
-        Ok(name) => {
-            let name = name.trim();
-            THEMES.iter().position(|t| t.name.eq_ignore_ascii_case(name)).unwrap_or(0)
-        }
-        Err(_) => 0,
-    }
+    let name = match assoc::setting_get("theme") {
+        Some(v) => v,
+        None => match assoc::roaming()
+            .and_then(|d| std::fs::read_to_string(d.join("theme.txt")).ok())
+        {
+            Some(text) => {
+                let legacy = text.trim().to_string();
+                if !legacy.is_empty() {
+                    assoc::setting_set("theme", &legacy);
+                }
+                if let Some(d) = assoc::roaming() {
+                    let _ = std::fs::remove_file(d.join("theme.txt"));
+                }
+                legacy
+            }
+            None => return 0,
+        },
+    };
+    THEMES.iter().position(|t| t.name.eq_ignore_ascii_case(name.trim())).unwrap_or(0)
 }
 
 fn theme_save(ix: usize) {
-    if let Some(p) = theme_file() {
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
+    assoc::setting_set("theme", THEMES[ix.min(THEMES.len() - 1)].name);
+    if let Some(d) = assoc::roaming() {
+        let p = d.join("theme.txt");
+        if p.exists() {
+            let _ = std::fs::remove_file(p);
         }
-        let _ = std::fs::write(&p, THEMES[ix.min(THEMES.len() - 1)].name);
     }
 }
 
-fn lang_file() -> Option<PathBuf> {
-    assoc::roaming().map(|d| d.join("language.txt"))
-}
-
+/// Language code, same registry value scheme as the theme (`language`).
 fn lang_load() -> usize {
-    let Some(p) = lang_file() else { return 0; };
-    match std::fs::read_to_string(&p) {
-        Ok(code) => {
-            let code = code.trim();
-            lang::LANGS.iter().position(|l| l.code.eq_ignore_ascii_case(code)).unwrap_or(0)
-        }
-        Err(_) => 0,
-    }
+    let code = match assoc::setting_get("language") {
+        Some(v) => v,
+        None => match assoc::roaming()
+            .and_then(|d| std::fs::read_to_string(d.join("language.txt")).ok())
+        {
+            Some(text) => {
+                let legacy = text.trim().to_string();
+                if !legacy.is_empty() {
+                    assoc::setting_set("language", &legacy);
+                }
+                if let Some(d) = assoc::roaming() {
+                    let _ = std::fs::remove_file(d.join("language.txt"));
+                }
+                legacy
+            }
+            None => return 0,
+        },
+    };
+    lang::LANGS.iter().position(|l| l.code.eq_ignore_ascii_case(code.trim())).unwrap_or(0)
 }
 
 fn lang_save(ix: usize) {
-    if let Some(p) = lang_file() {
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
+    assoc::setting_set("language", lang::LANGS[ix.min(lang::LANGS.len() - 1)].code);
+    if let Some(d) = assoc::roaming() {
+        let p = d.join("language.txt");
+        if p.exists() {
+            let _ = std::fs::remove_file(p);
         }
-        let _ = std::fs::write(&p, lang::LANGS[ix.min(lang::LANGS.len() - 1)].code);
     }
 }
 
 /// Where Continue saves the console identity: `%APPDATA%\PS3AIO\identity.txt`,
-/// beside theme.txt and language.txt, so an update or a fresh exe keeps it.
+/// beside keys.txt, so an update or a fresh exe keeps it.
 fn identity_file() -> Option<PathBuf> {
     assoc::roaming().map(|d| d.join(identity::FILE_NAME))
 }
@@ -907,7 +927,7 @@ fn run_native_func(func: &str, args: &[String], bools: &[bool], progress: &dyn F
         "sfo_print" | "sfo_edit" | "sfb_parse" | "sfb_edit" | "lic_dat_edit" | "pkg_info" | "pkg_view" | "pkg_extract" | "rap_to_klic" | "pkg_contentid" | "file_split" | "file_join" | "compare_elf" | "pup_extract" | "iso_extract" | "iso_inspect" | "psarc_extract" | "psarc_list" | "psarc_pack" | "archive_extract" | "dirsplit" | "pkg_build" | "hex_view" | "hard_link" | "hdd_browse" | "fat32_format" | "pup_view" | "registry_read" | "rif_to_rap" | "rap_to_klic_file" | "iso_build" | "pkg_finalize" => native_pkg_tools(func, args, progress),
         "ftp_client_op" | "ftp_sync" | "net_serve" | "ps3netsrv_serve" | "mmras_client_op" | "mmras_serve" | "web_temp" | "web_debug" | "netsrv_merge" | "cheat_read" | "cover_upload" | "mmtm_install" | "dex_mount" | "bdemu_read" | "games_database" | "game_updates" | "game_integrity" => native_net_tools(func, args, progress),
         "bruteforce_save" | "bsd_patch" | "bsd_apply" | "bsd_global" | "bsd_games" | "bsd_unlock" | "retroxmb_create" | "psp2ps3_convert" | "pbp_unpack" | "create_ps3_extra" | "xmb_xml_gen" | "pbp_pack" => native_save_media_tools(func, args, progress),
-        "flash_dump_check" | "trophy_edit" | "firmware_download" => native_extras(func, args, progress),
+        "flash_dump_check" | "trophy_edit" | "sfm_edit" | "firmware_download" => native_extras(func, args, progress),
         _ if func.starts_with("exe:") => native_launch_exe(func, args, progress),
         _ if func.starts_with("gui:") => native_launch_gui(func, progress),
         _ => Err(format!("Unknown function: {}", func)),
@@ -924,6 +944,7 @@ fn native_extras(func: &str, args: &[String], progress: &dyn Fn(u32, &str)) -> R
             extras::flash_dump_check(std::path::Path::new(g(0)), g(1))
         }
         "trophy_edit" => extras::trophy_edit(g(1), g(0), g(2), progress),
+        "sfm_edit" => extras::sfm_edit(g(1), g(0)),
         "firmware_download" => extras::firmware_download(g(0), g(1), progress),
         _ => Err(format!("Unknown function: {}", func)),
     }
@@ -2939,6 +2960,14 @@ fn all_tools() -> Vec<ToolDef> {
                 FieldDef { label: "Folder (extract out / repack in / output trp path)", kind: FieldKind::Dir },
             ]},
 
+        // ── SFM Editor ──
+        ToolDef { name: "SFM Editor", desc: "Inspect PS3 TROPCONF.SFM trophy configs - export the XML, edit, rebuild", category: "Trophy Editor", color: indigo,
+            native_func: "sfm_edit",
+            fields: vec![
+                FieldDef { label: "Trophy SFM file", kind: FieldKind::File(&[("Trophy config SFM", "*.sfm *.SFM"), ("All files", "*.*")]) },
+                FieldDef { label: "Action", kind: FieldKind::Combo(&["Inspect", "Export XML", "Rebuild from XML"]) },
+            ]},
+
         // ── Firmware Downloader ──
         ToolDef { name: "Firmware Downloader", desc: "Download HFW hybrid firmware (HEN) and Evilnat 4.93 CFW PEX builds straight to disk, MD5 checked", category: "Firmware Downloader", color: teal,
             native_func: "firmware_download",
@@ -3190,7 +3219,7 @@ const CHANGELOG: &[Release] = &[
             (
                 "File types",
                 &[
-                    "Install extensions sets every PS3 file type to open with this toolset - PKG, SELF, EBOOT.BIN, SPRX, ELF, SFO, SFB, PUP, ISO, PSARC, EDAT, SDAT, RAP, RIF, PFD, save patch scripts and its own job files.",
+                    "Install extensions sets every PS3 file type to open with this toolset - PKG, SELF, EBOOT.BIN, SPRX, ELF, SFO, SFB, SFM trophy configs, PUP, ISO, PSARC, EDAT, SDAT, RAP, RIF, PFD, save patch scripts and its own job files.",
                     "Scan folder checks all seventeen against where the exe sits now and repoints the ones still naming an old path. If nothing is stale it writes nothing, so it is safe to click whenever you like.",
                     "Moved or copied the exe? The same button reads Fix paths and puts every association back on this copy.",
                     "Remove puts your previous handlers back - whatever opened those files before the toolset took them - and deletes every key it wrote.",
@@ -3406,14 +3435,14 @@ struct App {
 impl App {
     fn new(ctx: &egui::Context) -> Self {
         // PS3THEME=<name> forces a theme for screenshot runs; normal launches
-        // read %APPDATA%\PS3AIO	heme.txt.
+        // read the `theme` value under HKCU\Software\PS3AIO.
         let theme_ix = std::env::var("PS3THEME")
             .ok()
             .and_then(|n| THEMES.iter().position(|t| t.name.eq_ignore_ascii_case(n.trim())))
             .unwrap_or_else(theme_load);
         apply_theme(theme_ix);
         // PS3LANG=<code> forces a language for screenshot runs; normal launches
-        // read %APPDATA%\PS3AIO\language.txt.
+        // read the `language` value under HKCU\Software\PS3AIO.
         let lang_ix = std::env::var("PS3LANG")
             .ok()
             .and_then(|c| lang::LANGS.iter().position(|l| l.code.eq_ignore_ascii_case(c.trim())))
@@ -4152,7 +4181,7 @@ impl App {
 
     /// Settings -> General -> Theme: one swatch per accent, drawn in its own
     /// colour; the selected one carries a white ring. The pick is applied
-    /// immediately and saved to %APPDATA%\PS3AIO\theme.txt.
+    /// immediately and saved to the `theme` value under HKCU\Software\PS3AIO.
     fn settings_theme_ui(&mut self, ui: &mut egui::Ui) {
         settings_heading(ui, lang::tr(lang::HEADING_THEME));
         ui.add_space(2.0);
@@ -4309,7 +4338,7 @@ impl App {
 
     /// Settings -> Language: one button per interface language, each written
     /// in its own language. The pick applies immediately and is saved to
-    /// %APPDATA%\PS3AIO\language.txt by its code.
+    /// the `language` value under HKCU\Software\PS3AIO by its code.
     fn settings_language_ui(&mut self, ui: &mut egui::Ui) {
         let muted = egui::Color32::from_rgb(100, 116, 139);
         settings_heading(ui, lang::tr(lang::HEADING_LANGUAGE));
@@ -4630,7 +4659,7 @@ impl App {
         settings_heading(ui, lang::tr(lang::HEADING_TWO_FILES));
         ui.label(
             egui::RichText::new(
-                "Both are written on first launch and never overwritten. Delete one and the \
+                "Written on first launch and never overwritten. Delete it and the \
                  next launch puts the built-in copy back.",
             )
             .size(10.5)
@@ -4656,14 +4685,6 @@ impl App {
                 ui.label(egui::RichText::new("keys.txt").size(11.0).color(body));
                 ui.label(
                     egui::RichText::new("scetool key table - every keyset the self writer signs with")
-                        .size(10.0)
-                        .color(muted),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("rip.rip").size(11.0).color(body));
-                ui.label(
-                    egui::RichText::new("PS3RIP pattern list - what gets deleted from a backup")
                         .size(10.0)
                         .color(muted),
                 );

@@ -488,6 +488,298 @@ pub fn firmware_download(label: &str, save_path: &str, progress: &dyn Fn(u32, &s
     ))
 }
 
+// ── Trophy SFM (TROPCONF.SFM) editor ───────────────────────────────────
+//
+// A PS3 trophy folder (NPWRxxxxx_00) carries TROPCONF.SFM: the trophy set's
+// definition. On a console it is a 0x40-byte header (magic 45 01 95 BA, ...,
+// payload length at 0x0C) followed by a `<!--Sce-Np-Trophy-Signature: ...-->`
+// comment and the <trophyconf> XML. RPCS3-style exports drop the header and
+// the comment and start straight at the XML. The signature is Sony's; an
+// edited XML keeps the old comment but nothing here can re-sign it.
+
+const SFM_MAGIC: [u8; 4] = [0x45, 0x01, 0x95, 0xBA];
+const SFM_HEADER: usize = 0x40;
+const SFM_SIG_MARK: &str = "<!--Sce-Np-Trophy-Signature:";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SfmTrophy {
+    pub id: String,
+    pub hidden: String,
+    pub ttype: String,
+    pub pid: String,
+    pub gid: Option<String>,
+    pub name: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SfmInfo {
+    pub version: String,
+    pub policy: String,
+    pub npcommid: String,
+    pub trophyset_version: String,
+    pub parental_level: String,
+    pub title_name: String,
+    pub title_detail: String,
+    pub trophies: Vec<SfmTrophy>,
+}
+
+/// One attribute of an XML start tag, matched on a word boundary so `id`
+/// never picks up `gid`.
+fn xml_attr(tag: &str, name: &str) -> Option<String> {
+    let pat = format!("{}=\"", name);
+    let mut from = 0usize;
+    while let Some(rel) = tag[from..].find(&pat) {
+        let at = from + rel;
+        let ok = at == 0 || tag.as_bytes()[at - 1].is_ascii_whitespace();
+        if ok {
+            let rest = &tag[at + pat.len()..];
+            let end = rest.find('"')?;
+            return Some(rest[..end].to_string());
+        }
+        from = at + 1;
+    }
+    None
+}
+
+/// Text inside the first `<tag ...>...</tag>` element.
+fn xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{}", tag);
+    let mut from = 0usize;
+    loop {
+        let at = from + xml[from..].find(&open)?;
+        let after = xml.as_bytes().get(at + open.len()).copied().unwrap_or(0);
+        if after == b'>' || after.is_ascii_whitespace() {
+            let gt = at + xml[at..].find('>')?;
+            let close = format!("</{}>", tag);
+            let cs = gt + xml[gt..].find(&close)?;
+            return Some(xml[gt + 1..cs].to_string());
+        }
+        from = at + 1;
+    }
+}
+
+fn sfm_trophies(xml: &str) -> Vec<SfmTrophy> {
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = xml[from..].find("<trophy") {
+        let at = from + rel;
+        let after = xml.as_bytes().get(at + 7).copied().unwrap_or(0);
+        if after != b'>' && !after.is_ascii_whitespace() {
+            from = at + 7;
+            continue;
+        }
+        let Some(gt_rel) = xml[at..].find('>') else { break };
+        let tag = &xml[at + 1..at + gt_rel];
+        let body_start = at + gt_rel + 1;
+        let Some(close_rel) = xml[body_start..].find("</trophy>") else { break };
+        let body = &xml[body_start..body_start + close_rel];
+        out.push(SfmTrophy {
+            id: xml_attr(tag, "id").unwrap_or_default(),
+            hidden: xml_attr(tag, "hidden").unwrap_or_default(),
+            ttype: xml_attr(tag, "ttype").unwrap_or_default(),
+            pid: xml_attr(tag, "pid").unwrap_or_default(),
+            gid: xml_attr(tag, "gid"),
+            name: xml_tag(body, "name").unwrap_or_default(),
+            detail: xml_tag(body, "detail").unwrap_or_default(),
+        });
+        from = body_start + close_rel + "</trophy>".len();
+    }
+    out
+}
+
+/// Split a .sfm into (0x40 header, signature comment, `<trophyconf>` XML).
+pub fn sfm_split(data: &[u8]) -> Result<(Option<Vec<u8>>, Option<String>, String), String> {
+    let (header, whole) = if data.len() >= SFM_HEADER && data[..4] == SFM_MAGIC {
+        (Some(data[..SFM_HEADER].to_vec()), &data[SFM_HEADER..])
+    } else {
+        (None, data)
+    };
+    let text = std::str::from_utf8(whole)
+        .map_err(|_| "not a trophy SFM: the data is not text".to_string())?;
+    let start = text
+        .find("<trophyconf")
+        .ok_or_else(|| "not a trophy SFM: no <trophyconf> element found".to_string())?;
+    let end_rel = text[start..]
+        .find("</trophyconf>")
+        .ok_or_else(|| "trophy SFM is truncated: no </trophyconf>".to_string())?;
+    let end = start + end_rel + "</trophyconf>".len();
+    let head = &text[..start];
+    let signature = head.find("<!--").and_then(|a| {
+        head[a..].find("-->").map(|b| head[a..a + b + 3].to_string())
+    });
+    Ok((header, signature, text[start..end].to_string()))
+}
+
+pub fn sfm_parse_xml(xml: &str) -> Result<SfmInfo, String> {
+    let conf = xml
+        .find("<trophyconf")
+        .ok_or_else(|| "no <trophyconf> element".to_string())?;
+    let gt = xml[conf..]
+        .find('>')
+        .ok_or_else(|| "truncated <trophyconf> tag".to_string())?;
+    let conf_tag = &xml[conf + 1..conf + gt];
+    Ok(SfmInfo {
+        version: xml_attr(conf_tag, "version").unwrap_or_default(),
+        policy: xml_attr(conf_tag, "policy").unwrap_or_default(),
+        npcommid: xml_tag(xml, "npcommid").unwrap_or_default(),
+        trophyset_version: xml_tag(xml, "trophyset-version").unwrap_or_default(),
+        parental_level: xml_tag(xml, "parental-level").unwrap_or_default(),
+        title_name: xml_tag(xml, "title-name").unwrap_or_default(),
+        title_detail: xml_tag(xml, "title-detail").unwrap_or_default(),
+        trophies: sfm_trophies(xml),
+    })
+}
+
+fn ttype_word(t: &str) -> &'static str {
+    match t {
+        "P" => "Platinum",
+        "G" => "Gold",
+        "S" => "Silver",
+        "B" => "Bronze",
+        _ => "?",
+    }
+}
+
+/// SFM Editor actions: Inspect (default), Export XML (writes `<stem>.xml`
+/// beside the file), Rebuild from XML (takes that xml back into the .sfm).
+pub fn sfm_edit(action: &str, file: &str) -> Result<String, String> {
+    let act = action.to_ascii_lowercase();
+    let path = Path::new(file.trim());
+    if file.trim().is_empty() {
+        return Err("Missing SFM file".to_string());
+    }
+    let data = std::fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    let (header, signature, xml) = sfm_split(&data)?;
+
+    if act.starts_with("export") {
+        let out_path = path.with_extension("xml");
+        let mut text = xml.clone();
+        text.push('\n');
+        std::fs::write(&out_path, text.as_bytes())
+            .map_err(|e| format!("cannot write {}: {}", out_path.display(), e))?;
+        return Ok(format!(
+            "Exported XML: {}\n  edit the trophy names, details and attributes in that file, then run\n  \"Rebuild from XML\" on the .sfm to write it back.\n  {} trophy entries.",
+            out_path.display(),
+            sfm_trophies(&xml).len()
+        ));
+    }
+
+    if act.starts_with("rebuild") {
+        let xml_path = path.with_extension("xml");
+        let edited = std::fs::read(&xml_path).map_err(|e| {
+            format!(
+                "cannot read {}: {} - Export XML first, edit it, then rebuild",
+                xml_path.display(),
+                e
+            )
+        })?;
+        let (_, _, new_xml) = sfm_split(&edited)
+            .map_err(|e| format!("{}: {}", xml_path.display(), e))?;
+        let info = sfm_parse_xml(&new_xml)?;
+        let out_bytes = match &header {
+            Some(h) => {
+                let mut payload = String::new();
+                if let Some(sig) = &signature {
+                    payload.push_str(sig);
+                    payload.push('\n');
+                }
+                payload.push_str(&new_xml);
+                payload.push('\n');
+                let mut out = h.clone();
+                // 0x0C: payload length, big endian, excluding the zero padding.
+                out[0x0C..0x10].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+                out.extend_from_slice(payload.as_bytes());
+                let pad = (SFM_HEADER - (out.len() % SFM_HEADER)) % SFM_HEADER;
+                out.extend(std::iter::repeat(0u8).take(pad));
+                out
+            }
+            None => new_xml.as_bytes().to_vec(),
+        };
+        std::fs::write(path, &out_bytes)
+            .map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+        let mut out = format!(
+            "Rebuilt {} ({} bytes, {} trophies, title-name: {})",
+            path.display(),
+            out_bytes.len(),
+            info.trophies.len(),
+            info.title_name
+        );
+        if signature.is_some() {
+            out.push_str(
+                "\n  The Sce-Np-Trophy-Signature comment is kept as-is but no longer matches the edited XML.\n  PC trophy tools read it regardless; the console may not.",
+            );
+        }
+        return Ok(out);
+    }
+
+    // Inspect.
+    let info = sfm_parse_xml(&xml)?;
+    let mut out = String::new();
+    out.push_str(&format!("Trophy config SFM: {}\n", path.display()));
+    out.push_str(&"=".repeat(60));
+    out.push('\n');
+    if header.is_some() {
+        out.push_str("  container : PS3 signed form (0x40 header + XML)\n");
+    } else {
+        out.push_str("  container : plain XML (no 0x40 header - RPCS3-style export)\n");
+    }
+    match &signature {
+        Some(sig) => {
+            let hexlen = sig
+                .strip_prefix(SFM_SIG_MARK)
+                .map(|r| r.split("-->").next().unwrap_or("").trim().len())
+                .unwrap_or(0);
+            out.push_str(&format!(
+                "  signature : Sce-Np-Trophy-Signature present ({} hex digits)\n",
+                hexlen
+            ));
+        }
+        None => out.push_str("  signature : none\n"),
+    }
+    let cnt = |k: &str| info.trophies.iter().filter(|t| t.ttype.eq_ignore_ascii_case(k)).count();
+    out.push_str(&format!(
+        "  trophies  : {} ({} platinum, {} gold, {} silver, {} bronze)\n",
+        info.trophies.len(),
+        cnt("P"),
+        cnt("G"),
+        cnt("S"),
+        cnt("B")
+    ));
+    out.push('\n');
+    out.push_str("Trophy set\n");
+    out.push_str(&format!("  version           : {}\n", info.version));
+    if !info.policy.is_empty() {
+        out.push_str(&format!("  policy            : {}\n", info.policy));
+    }
+    out.push_str(&format!("  npcommid          : {}\n", info.npcommid));
+    out.push_str(&format!("  trophyset-version : {}\n", info.trophyset_version));
+    out.push_str(&format!("  parental-level    : {}\n", info.parental_level));
+    out.push_str(&format!("  title-name        : {}\n", info.title_name));
+    out.push_str(&format!("  title-detail      : {}\n", info.title_detail));
+    out.push('\n');
+    out.push_str("Trophies\n");
+    for t in &info.trophies {
+        let mut line = format!(
+            "  {:>3}  {} {:<8}  hidden={:<3}  {}",
+            t.id,
+            t.ttype,
+            ttype_word(&t.ttype),
+            t.hidden,
+            t.name
+        );
+        if let Some(g) = &t.gid {
+            line.push_str(&format!("  [gid {}]", g));
+        }
+        out.push_str(&line);
+        out.push('\n');
+        if !t.detail.is_empty() {
+            out.push_str(&format!("       {}\n", t.detail));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,5 +844,104 @@ mod tests {
         assert_eq!(firmware_md5_for("HFW 4.93.1 (latest)"), Some("d5b1f953972d0fbbba5981181d5dd086"));
         assert!(firmware_url("nonsense").is_err());
         assert_eq!(FIRMWARE_VERSIONS.len(), 5);
+    }
+
+    fn sample_sfm() -> Vec<u8> {
+        // Mirrors the shipped sample: 0x40 header, sig comment + '\n', XML + '\n', zero pad.
+        let xml = "<trophyconf version=\"1.1\" policy=\"freemium\">\n <npcommid>NPWR04196_00</npcommid>\n <trophyset-version>01.01</trophyset-version>\n <parental-level license-area=\"default\">0</parental-level>\n <title-name>Jetpack Joyride</title-name>\n <title-detail>Trophies for Jetpack Joyride</title-detail>\n <trophy id=\"000\" hidden=\"no\" ttype=\"B\" pid=\"-1\">\n  <name>Alpha Charlie Echo</name>\n  <detail>Fly over 2kms</detail>\n </trophy>\n <trophy id=\"001\" hidden=\"yes\" ttype=\"P\" pid=\"-1\" gid=\"7\">\n  <name>All the things!</name>\n  <detail>Unlock all the Gadgets</detail>\n </trophy>\n</trophyconf>";
+        let sig = format!("<!--Sce-Np-Trophy-Signature: {}-->", "ab".repeat(160));
+        let payload = format!("{}\n{}\n", sig, xml);
+        let mut out = vec![0u8; 0x40];
+        out[..4].copy_from_slice(&SFM_MAGIC);
+        out[4..8].copy_from_slice(&1u32.to_be_bytes());
+        out[0x0C..0x10].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload.as_bytes());
+        let pad = (0x40 - (out.len() % 0x40)) % 0x40;
+        out.extend(std::iter::repeat(0u8).take(pad));
+        out
+    }
+
+    #[test]
+    fn sfm_split_finds_the_header_signature_and_xml() {
+        let data = sample_sfm();
+        let (h, sig, xml) = sfm_split(&data).unwrap();
+        assert_eq!(h.as_ref().unwrap().len(), 0x40);
+        assert!(sig.unwrap().starts_with("<!--Sce-Np-Trophy-Signature:"));
+        assert!(xml.starts_with("<trophyconf"));
+        assert!(xml.ends_with("</trophyconf>"));
+        // RPCS3-style: XML only, no header.
+        let (h2, sig2, xml2) = sfm_split(xml.as_bytes()).unwrap();
+        assert!(h2.is_none() && sig2.is_none());
+        assert_eq!(xml2, xml);
+        assert!(sfm_split(b"not a trophy file").is_err());
+    }
+
+    #[test]
+    fn sfm_parse_reads_the_trophy_set_and_entries() {
+        let (_, _, xml) = sfm_split(&sample_sfm()).unwrap();
+        let info = sfm_parse_xml(&xml).unwrap();
+        assert_eq!(info.version, "1.1");
+        assert_eq!(info.policy, "freemium");
+        assert_eq!(info.npcommid, "NPWR04196_00");
+        assert_eq!(info.title_name, "Jetpack Joyride");
+        assert_eq!(info.parental_level, "0");
+        assert_eq!(info.trophies.len(), 2);
+        assert_eq!(info.trophies[0].id, "000");
+        assert_eq!(info.trophies[0].ttype, "B");
+        assert_eq!(info.trophies[0].name, "Alpha Charlie Echo");
+        assert_eq!(info.trophies[0].gid, None);
+        assert_eq!(info.trophies[1].hidden, "yes");
+        assert_eq!(info.trophies[1].gid.as_deref(), Some("7"));
+    }
+
+    #[test]
+    fn sfm_inspect_lists_the_set() {
+        let dir = std::env::temp_dir().join(format!("ps3aio_sfm_inspect_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("TROPCONF.SFM");
+        std::fs::write(&p, sample_sfm()).unwrap();
+        let out = sfm_edit("Inspect", p.to_str().unwrap()).unwrap();
+        assert!(out.contains("PS3 signed form"), "{}", out);
+        assert!(out.contains("NPWR04196_00"), "{}", out);
+        assert!(out.contains("Jetpack Joyride"), "{}", out);
+        assert!(out.contains("Alpha Charlie Echo"), "{}", out);
+        assert!(out.contains("2 (1 platinum, 0 gold, 0 silver, 1 bronze)"), "{}", out);
+        assert!(out.contains("320 hex digits"), "{}", out);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sfm_export_edit_rebuild_round_trips() {
+        let dir = std::env::temp_dir().join(format!("ps3aio_sfm_edit_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("TROPCONF.SFM");
+        std::fs::write(&p, sample_sfm()).unwrap();
+        sfm_edit("Export XML", p.to_str().unwrap()).unwrap();
+        let xp = dir.join("TROPCONF.xml");
+        let text = std::fs::read_to_string(&xp).unwrap();
+        assert!(text.starts_with("<trophyconf"), "{}", text);
+        std::fs::write(&xp, text.replace("Alpha Charlie Echo", "Alpha Bravo Charlie")).unwrap();
+        let out = sfm_edit("Rebuild from XML", p.to_str().unwrap()).unwrap();
+        assert!(out.contains("Rebuilt"), "{}", out);
+        let data = std::fs::read(&p).unwrap();
+        assert_eq!(data.len() % 0x40, 0, "zero padded to the 0x40 boundary");
+        let (h, sig, xml) = sfm_split(&data).unwrap();
+        assert!(h.is_some() && sig.is_some());
+        assert!(xml.contains("Alpha Bravo Charlie"), "{}", xml);
+        assert!(!xml.contains("Alpha Charlie Echo"));
+        let plen = u32::from_be_bytes([data[0x0C], data[0x0D], data[0x0E], data[0x0F]]) as usize;
+        assert_eq!(plen, data.iter().rposition(|b| *b != 0).unwrap() + 1 - 0x40, "payload length field");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sfm_rebuild_needs_the_exported_xml() {
+        let dir = std::env::temp_dir().join(format!("ps3aio_sfm_missing_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("TROPCONF.SFM");
+        std::fs::write(&p, sample_sfm()).unwrap();
+        let e = sfm_edit("Rebuild from XML", p.to_str().unwrap()).unwrap_err();
+        assert!(e.contains("Export XML first"), "{}", e);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

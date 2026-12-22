@@ -7,10 +7,11 @@
 //! the same set of paths deleted.
 //!
 //! The second is the data folder. A toolset shipped as one exe has nowhere to
-//! keep the two files that are meant to be edited by hand - the scetool key
-//! table and the PS3RIP pattern list - so they are written to
-//! `%APPDATA%\PS3AIO` on first run and read from there afterwards. A missing
-//! file is not an error: the copies compiled into the binary are the same data.
+//! keep the files that are meant to be edited by hand - the scetool key table
+//! and the games database - so they live in `%APPDATA%\PS3AIO` from first run
+//! on. A missing file is not an error: the copies compiled into the binary are
+//! the same data. Settings (theme, language) and the association manifest live
+//! in the registry, not as txt files; a pre-registry assoc.txt is imported once.
 
 use std::path::{Path, PathBuf};
 
@@ -49,6 +50,7 @@ pub const KINDS: &[Kind] = &[
     Kind { ext: "elf",         label: "PS3 / PPE ELF",          tool: "Eboot Info",          ours: false },
     Kind { ext: "sfo",         label: "PARAM.SFO",              tool: "SFO Editor",          ours: false },
     Kind { ext: "sfb",         label: "Disc SFB (PS3_DISC.SFB)", tool: "Disc SFB Editor",    ours: false },
+    Kind { ext: "sfm",         label: "PS3 trophy config (TROPCONF.SFM)", tool: "SFM Editor", ours: false },
     Kind { ext: "pup",         label: "PS3 firmware update",    tool: "PUP Viewer",          ours: false },
     Kind { ext: "iso",         label: "PS3 disc image",         tool: "ISO Inspector",       ours: false },
     Kind { ext: "psarc",       label: "PS3 PSARC archive",      tool: "List PSARC",          ours: false },
@@ -139,6 +141,9 @@ pub fn keys_path() -> PathBuf {
 }
 
 /// The PS3RIP pattern list, from the roaming copy when it is there.
+/// The PS3RIP pattern list. The default list is compiled into the exe, so no
+/// file is written for it; a `rip.rip` the reader put in the data folder by
+/// hand still wins when it has something in it.
 pub fn rip_patterns() -> String {
     if let Some(d) = roaming() {
         if let Ok(text) = std::fs::read_to_string(d.join("rip.rip")) {
@@ -150,10 +155,22 @@ pub fn rip_patterns() -> String {
     crate::ps3lib::RIP_DEFAULT_PATTERNS.to_string()
 }
 
-/// The manifest names the exe that was registered. A reader who moves the exe
-/// after registering otherwise gets a dead "Open with" entry with no way to see
-/// why, so the path is compared on every launch.
-pub fn manifest_path() -> Option<PathBuf> {
+// ---------------------------------------------------------------- settings
+
+/// One named setting from `HKCU\Software\PS3AIO` - the theme name, the
+/// language code. Settings live in the registry beside the association data
+/// instead of as little txt files in the data folder.
+pub fn setting_get(name: &str) -> Option<String> {
+    registry::get(&format!("Software\\{}", APP_KEY), name)
+}
+
+pub fn setting_set(name: &str, value: &str) {
+    registry::set(&format!("Software\\{}", APP_KEY), name, value);
+}
+
+/// Where the association manifest used to be written as a text file. Read
+/// once on upgrade and imported into the registry, then removed.
+fn legacy_manifest_path() -> Option<PathBuf> {
     roaming().map(|d| d.join("assoc.txt"))
 }
 
@@ -166,9 +183,13 @@ fn quoted_exe() -> String {
     format!("\"{}\"", exe_path().display())
 }
 
-/// Create the data folders and drop the two editable files in, if they are not
+/// Create the data folders and drop the editable key table in, if it is not
 /// already there. Never overwrites: a reader who edits the key table keeps the
 /// edit across updates.
+///
+/// The PS3RIP pattern list is compiled in and no longer written as `rip.rip`;
+/// a first-run copy that is byte-identical to the built-in list is removed on
+/// sight. A customised `rip.rip` is left alone and still read.
 ///
 /// Returns the notes worth showing - a fresh install says what it wrote, a
 /// repeat launch says nothing.
@@ -186,10 +207,11 @@ pub fn ensure_layout() -> Vec<String> {
             }
         }
         let rip = roam.join("rip.rip");
-        if !rip.exists() {
-            match std::fs::write(&rip, crate::ps3lib::RIP_DEFAULT_PATTERNS) {
-                Ok(_) => notes.push(format!("wrote {}", rip.display())),
-                Err(e) => notes.push(format!("{}: {}", rip.display(), e)),
+        if rip.exists() {
+            if let Ok(text) = std::fs::read_to_string(&rip) {
+                if text == crate::ps3lib::RIP_DEFAULT_PATTERNS {
+                    let _ = std::fs::remove_file(&rip);
+                }
             }
         }
     }
@@ -236,8 +258,77 @@ impl Manifest {
     }
 }
 
-pub fn read_manifest() -> Option<Manifest> {
-    let text = std::fs::read_to_string(manifest_path()?).ok()?;
+/// Registry key the manifest lives under, beside the toolset's other data.
+pub const MANIFEST_KEY: &str = "Software\\PS3AIO\\manifest";
+
+/// The manifest as registry value pairs: `exe`, `exts` (comma list), and -
+/// only when a forced run recorded prior defaults - `taken` (comma list of
+/// extensions) plus `prev.<ext>` for each non-empty one. Pure, so the round
+/// trip is testable without touching a key.
+pub fn manifest_encode(m: &Manifest) -> Vec<(String, String)> {
+    let mut v = vec![
+        ("exe".to_string(), m.exe.clone()),
+        ("exts".to_string(), m.exts.join(",")),
+    ];
+    if !m.prev.is_empty() {
+        v.push((
+            "taken".to_string(),
+            m.prev.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>().join(","),
+        ));
+        for (ext, was) in &m.prev {
+            if !was.is_empty() {
+                v.push((format!("prev.{}", ext), was.clone()));
+            }
+        }
+    }
+    v
+}
+
+/// Inverse of [`manifest_encode`]. A `taken` extension with no `prev.<ext>`
+/// value is an empty prior default - teardown deletes the value rather than
+/// writing an empty string back.
+pub fn manifest_decode(vals: &[(String, String)]) -> Option<Manifest> {
+    let get = |k: &str| vals.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    let exe = get("exe")?;
+    if exe.is_empty() {
+        return None;
+    }
+    let list = |k: &str| -> Vec<String> {
+        get(k)
+            .map(|s| s.split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect())
+            .unwrap_or_default()
+    };
+    let exts = list("exts");
+    let prev = list("taken")
+        .into_iter()
+        .map(|e| {
+            let was = get(&format!("prev.{}", e)).unwrap_or_default();
+            (e, was)
+        })
+        .collect();
+    Some(Manifest { exe, exts, prev })
+}
+
+/// The manifest currently in the registry, without the legacy-file import.
+fn read_manifest_registry() -> Option<Manifest> {
+    let exe = registry::get(MANIFEST_KEY, "exe")?;
+    let mut vals = vec![
+        ("exe".to_string(), exe),
+        ("exts".to_string(), registry::get(MANIFEST_KEY, "exts").unwrap_or_default()),
+    ];
+    let taken = registry::get(MANIFEST_KEY, "taken").unwrap_or_default();
+    for e in taken.split(',').filter(|x| !x.is_empty()) {
+        let name = format!("prev.{}", e);
+        if let Some(v) = registry::get(MANIFEST_KEY, &name) {
+            vals.push((name, v));
+        }
+    }
+    vals.push(("taken".to_string(), taken));
+    manifest_decode(&vals)
+}
+
+/// The old `assoc.txt` text form, read once on upgrade.
+fn parse_manifest_text(text: &str) -> Option<Manifest> {
     let mut m = Manifest::default();
     for line in text.lines() {
         let line = line.trim();
@@ -246,8 +337,6 @@ pub fn read_manifest() -> Option<Manifest> {
         } else if let Some(v) = line.strip_prefix("ext=") {
             m.exts.push(v.to_ascii_lowercase());
         } else if let Some(v) = line.strip_prefix("prev.") {
-            // `prev.pkg=` with nothing after the `=` is meaningful: no default
-            // existed, and teardown has to delete rather than restore.
             if let Some((ext, was)) = v.split_once('=') {
                 m.prev.push((ext.to_ascii_lowercase(), was.to_string()));
             }
@@ -256,26 +345,31 @@ pub fn read_manifest() -> Option<Manifest> {
     if m.exe.is_empty() { None } else { Some(m) }
 }
 
+pub fn read_manifest() -> Option<Manifest> {
+    if let Some(m) = read_manifest_registry() {
+        return Some(m);
+    }
+    // One-way import: the old text manifest moves into the registry and the
+    // file goes, so the data folder stops carrying it.
+    let path = legacy_manifest_path()?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let m = parse_manifest_text(&text)?;
+    let _ = write_manifest(&m);
+    let _ = std::fs::remove_file(&path);
+    Some(m)
+}
+
 fn write_manifest(m: &Manifest) -> Result<(), String> {
-    let path = manifest_path().ok_or("no %APPDATA%")?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+    registry::delete_tree(MANIFEST_KEY);
+    for (name, value) in manifest_encode(m) {
+        registry::set(MANIFEST_KEY, &name, &value);
     }
-    let mut text = String::new();
-    text.push_str("# Written by the toolset's File types page. Deleting it makes\n");
-    text.push_str("# the next launch treat the associations as not registered.\n");
-    text.push_str(&format!("exe={}\n", m.exe));
-    for e in &m.exts {
-        text.push_str(&format!("ext={}\n", e));
-    }
-    for (ext, was) in &m.prev {
-        text.push_str(&format!("prev.{}={}\n", ext, was));
-    }
-    std::fs::write(&path, text).map_err(|e| format!("{}: {}", path.display(), e))
+    Ok(())
 }
 
 fn clear_manifest() {
-    if let Some(p) = manifest_path() {
+    registry::delete_tree(MANIFEST_KEY);
+    if let Some(p) = legacy_manifest_path() {
         let _ = std::fs::remove_file(p);
     }
 }
@@ -335,8 +429,8 @@ fn target_for(exe: &Path) -> Target {
 /// the exe (a negative index means "by ID", not "by position"). Resource IDs
 /// are assigned in build.rs: 2 .pkg, 3 .self, 4 .bin, 5 .sfb, 6 .elf, 7 .sfo,
 /// 8 .ps3aio, 9 .ps3savepatch, 10 .psarc, 11 .pup, 12 .rap, 13 .rif, 14 .sdat,
-/// 15 .edat, 16 .pfd, 17 .iso, 18 .sprx. Extensions without a badge keep the
-/// exe's main icon.
+/// 15 .edat, 16 .pfd, 17 .iso, 18 .sprx, 19 .sfm. Extensions without a badge
+/// keep the exe's main icon.
 fn icon_for(exe_text: &str, ext: &str) -> String {
     match ext {
         "pkg" => format!("{},-2", exe_text),
@@ -356,6 +450,7 @@ fn icon_for(exe_text: &str, ext: &str) -> String {
         "pfd" => format!("{},-16", exe_text),
         "iso" => format!("{},-17", exe_text),
         "sprx" => format!("{},-18", exe_text),
+        "sfm" => format!("{},-19", exe_text),
         _ => exe_text.to_string(),
     }
 }
@@ -984,11 +1079,12 @@ pub fn uninstall() -> Result<(), String> {
     // `RegisteredApplications` is shared with every other program on the
     // machine: remove this app's value, never the key.
     registry::delete_value("Software\\RegisteredApplications", registry::app_key());
+    // The manifest key goes first so the parent can be deleted while empty.
+    clear_manifest();
     // The parent of the Capabilities tree is left empty by the loop above.
     // Deleted only if nothing else is under it - see `delete_empty_key`.
     registry::delete_empty_key(&format!("Software\\{}", APP_KEY));
     registry::notify_shell();
-    clear_manifest();
     Ok(())
 }
 
@@ -1137,36 +1233,33 @@ mod tests {
     }
 
     #[test]
-    fn a_manifest_round_trips_through_its_text_form() {
+    fn a_manifest_round_trips_through_its_value_form() {
         let m = Manifest {
             exe: "C:\\x\\ps3aio.exe".into(),
             exts: vec!["pkg".into(), "sfo".into()],
             prev: vec![("pkg".into(), "Local\\Package".into()), ("sfo".into(), String::new())],
         };
-        let mut text = format!("exe={}\n", m.exe);
-        for e in &m.exts {
-            text.push_str(&format!("ext={}\n", e));
-        }
-        for (ext, was) in &m.prev {
-            text.push_str(&format!("prev.{}={}\n", ext, was));
-        }
-        let mut back = Manifest::default();
-        for line in text.lines() {
-            if let Some(v) = line.strip_prefix("exe=") {
-                back.exe = v.to_string();
-            } else if let Some(v) = line.strip_prefix("ext=") {
-                back.exts.push(v.to_string());
-            } else if let Some(v) = line.strip_prefix("prev.") {
-                if let Some((ext, was)) = v.split_once('=') {
-                    back.prev.push((ext.to_string(), was.to_string()));
-                }
-            }
-        }
+        let vals = manifest_encode(&m);
+        assert!(vals.iter().any(|(k, v)| k == "taken" && v == "pkg,sfo"), "{vals:?}");
+        assert!(vals.iter().any(|(k, v)| k == "prev.pkg" && v == "Local\\Package"), "{vals:?}");
+        assert!(!vals.iter().any(|(k, _)| k == "prev.sfo"), "an empty prior default writes no value");
+        let back = manifest_decode(&vals).expect("decode");
         assert_eq!(back, m);
         // An empty prior value has to survive as an empty value, not vanish:
         // teardown has to know the difference between "put this back" and
         // "there was nothing here, delete it".
         assert_eq!(back.prev[1].1, "");
+        assert!(manifest_decode(&[("exts".into(), "pkg".into())]).is_none(), "no exe is not a manifest");
+    }
+
+    #[test]
+    fn the_old_assoc_text_is_still_readable_for_the_import() {
+        let text = "# old manifest\nexe=C:\\x\\ps3aio.exe\next=pkg\next=sfo\nprev.pkg=Local\\Package\nprev.sfo=\n";
+        let m = parse_manifest_text(text).expect("legacy text");
+        assert_eq!(m.exe, "C:\\x\\ps3aio.exe");
+        assert_eq!(m.exts, vec!["pkg", "sfo"]);
+        assert_eq!(m.prev, vec![("pkg".to_string(), "Local\\Package".to_string()), ("sfo".to_string(), String::new())]);
+        assert!(parse_manifest_text("nothing here").is_none());
     }
 
     #[test]
